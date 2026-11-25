@@ -1,0 +1,13 @@
+{% load i18n %}
+<div class="dropdown-filter-container" style="margin: 8px 0 12px 0; padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;">
+    <label style="display: block; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #475569; margin-bottom: 4px;">
+        {{ title }}
+    </label>
+    <select onchange="window.location.href=this.value;" style="width: 100%; box-sizing: border-box; padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 4px; background: #ffffff; font-size: 12px; color: #1e293b; cursor: pointer;">
+        {% for choice in choices %}
+            <option value="{{ choice.query_string|iriencode }}" {% if choice.selected %}selected="selected"{% endif %}>
+                {{ choice.display }}
+            </option>
+        {% endfor %}
+    </select>
+</div>

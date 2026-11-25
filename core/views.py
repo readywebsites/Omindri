@@ -1,0 +1,1419 @@
+import json
+import hashlib
+import time
+from decimal import Decimal
+from django.http import JsonResponse, HttpResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.db.models import Q, Min, Max, Avg, Count
+from django.core.paginator import Paginator
+
+from .models import (
+    Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
+    ProductRating, UserAccount, CartItem, WishlistItem, Order, OrderItem,
+    Address, StoneAuthenticity, ContactMessage, Blog
+)
+
+# --------------------------------------------------------------------------
+# Helper functions
+# --------------------------------------------------------------------------
+def parse_request_data(request):
+    """Parse JSON body or POST form data."""
+    if request.body:
+        try:
+            return json.loads(request.body.decode('utf-8'))
+        except Exception:
+            pass
+    if request.POST:
+        return request.POST.dict()
+    return request.GET.dict()
+
+def get_identifier(request):
+    """Retrieve active shopping identifier (user_id or guest_id)."""
+    user_id = request.session.get('user_id')
+    if user_id:
+        return str(user_id)
+    guest_header = request.headers.get('X-Guest-Id')
+    if guest_header:
+        return str(guest_header)
+    guest_param = request.GET.get('guest_id')
+    if guest_param:
+        return str(guest_param)
+    if not request.session.session_key:
+        request.session.create()
+    return str(request.session.session_key)
+
+def hash_password(password):
+    """Hash password with sha1 (compatible with legacy PHP database)."""
+    return hashlib.sha1(password.encode('utf-8')).hexdigest()
+
+def format_product_summary(product):
+    """Format product for catalog cards and curations."""
+    variants = list(product.variants.all())
+    colors = list(product.colors.all())
+
+    saleprice = float(variants[0].saleprice) if variants else 0.0
+    mrp = float(variants[0].mrp) if variants and variants[0].mrp else saleprice
+    discount = float(variants[0].discount) if variants and variants[0].discount else (
+        round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice else 0.0
+    )
+
+    main_img = colors[0].main_image if colors and colors[0].main_image else ''
+    image_url = f"uploaded_img/{main_img}" if main_img else ''
+
+    # Ratings
+    ratings = list(product.ratings.all())
+    rating_count = len(ratings)
+    avg_rating = round(sum(r.rating for r in ratings) / rating_count, 1) if rating_count else 5.0
+
+    return {
+        'id': product.id,
+        'productname': product.productname,
+        'title': product.productname,
+        'category': product.category,
+        'subcategory': product.subcategory,
+        'product_type': product.product_type,
+        'productshortdescription': product.productshortdescription,
+        'saleprice': saleprice,
+        'mrp': mrp,
+        'discount': discount,
+        'weight_unit': variants[0].weight_unit if variants else '',
+        'main_image': main_img,
+        'image': main_img,
+        'image_url': image_url,
+        'avg_rating': avg_rating,
+        'rating_count': rating_count or 12,
+    }
+
+
+def format_banner_data(b):
+    """Format banner model instance for dynamic frontend consumption."""
+    img = b.images or (b.banner_image.name if b.banner_image else '')
+    clean_img = img.replace('banner/', '')
+    img_url = f"uploaded_img/banner/{clean_img}" if clean_img else ''
+
+    title = b.title or b.category_name or 'Sacred Offering'
+    sub_title = b.sub_title or b.offername or 'SACRED OFFERING'
+    description = b.description or b.top_text or ''
+
+    # Clean single-word 3D beveled hero title
+    words = [w for w in title.strip().split(' ') if w]
+    first_word = ''.join(c for c in words[0].lower() if c.isalpha()) if words else 'omindri'
+    hero_word = f"{first_word}." if first_word else 'omindri.'
+
+    return {
+        'id': b.id,
+        'image': f"banner/{clean_img}",
+        'image_url': img_url,
+        'title': title,
+        'sub_title': sub_title,
+        'subtitle': sub_title,
+        'description': description,
+        'heroWord': hero_word,
+        'tag': sub_title.upper(),
+        'ctaText': 'Explore Sacred Items',
+        'ctaLink': b.link or '/collection',
+        # Badge 1: Speciality / Status (circle number + name)
+        'status_label': b.status_label or 'STATUS',
+        'status_circle_number': b.status_circle_number or '528',
+        'badgeText': b.status_circle_number or '528',
+        'status_name': b.status_name or 'Consecrated',
+        'statusValue': b.status_name or 'Consecrated',
+        # Badge 2: Two fields (Title and Sub Title)
+        'badge2_title': b.badge2_title or 'CERTIFIED',
+        'specLabel': b.badge2_title or 'CERTIFIED',
+        'badge2_subtitle': b.badge2_subtitle or 'Vedic Lab Tested',
+        'specValue': b.badge2_subtitle or 'Vedic Lab Tested',
+        # Shuffling / Position
+        'position': b.position,
+        'devicetype': b.devicetype,
+        'placement': b.placement,
+        'status': b.status,
+        'raw': {
+            'id': b.id,
+            'title': title,
+            'sub_title': sub_title,
+            'description': description,
+            'status_label': b.status_label,
+            'status_circle_number': b.status_circle_number,
+            'status_name': b.status_name,
+            'badge2_title': b.badge2_title,
+            'badge2_subtitle': b.badge2_subtitle,
+            'position': b.position,
+            'category_name': b.category_name,
+            'offername': b.offername,
+            'top_text': b.top_text,
+            'images': b.images,
+            'link': b.link,
+            'devicetype': b.devicetype,
+            'placement': b.placement,
+        }
+    }
+
+
+def format_category_data(cat):
+    """Serialize Category instance with subcategories, thumbnail, and category banner image."""
+    prod_count = Product.objects.filter(
+        Q(categories=cat) | Q(category__icontains=cat.categoriename) | Q(category_id__contains=str(cat.id))
+    ).filter(~Q(status__in=['inactive', '0', 'disabled'])).distinct().count()
+
+    subs = []
+    for sub in cat.subcategories.all():
+        sub_img = sub.image or ''
+        sub_url = (
+            f"uploaded_img/subcategory/{sub_img}" if sub_img.startswith('subcat_')
+            else (f"uploaded_img/{sub_img}" if sub_img else '')
+        )
+        subs.append({
+            'id': sub.id,
+            'name': sub.subcategory,
+            'subcategory': sub.subcategory,
+            'image': sub_img,
+            'image_url': sub_url,
+        })
+
+    cat_img = cat.images or ''
+    cat_url = (
+        f"uploaded_img/catelog/{cat_img}" if cat_img.startswith('catelog_')
+        else (f"uploaded_img/{cat_img}" if cat_img else '')
+    )
+
+    banner_img_name = cat.banner_image.name if cat.banner_image else ''
+    banner_img_url = f"uploaded_img/{banner_img_name}" if banner_img_name else ''
+
+    return {
+        'id': cat.id,
+        'name': cat.categoriename,
+        'categoriename': cat.categoriename,
+        'images': cat_img,
+        'image': cat_url,
+        'image_url': cat_url,
+        'banner_image': banner_img_name,
+        'banner_image_url': banner_img_url,
+        'product_count': prod_count,
+        'subcategories': subs,
+    }
+
+
+def get_recommended_products(product, limit=8):
+    """Recommend active products strictly prioritized by subcategory and primary category relevance."""
+    def split_tokens(val):
+        return [t.strip() for t in (val or '').split(',') if t.strip()]
+
+    prod_cats_raw = [c.categoriename.strip() for c in product.categories.all() if c.categoriename]
+    for c_name in split_tokens(product.category):
+        if c_name.lower() not in [x.lower() for x in prod_cats_raw]:
+            prod_cats_raw.append(c_name)
+
+    # Prefer the string field's first listed category (e.g. 'Mala' in 'Mala, Energy Stone') as primary
+    first_str_cats = split_tokens(product.category)
+    primary_cat = (first_str_cats[0] if first_str_cats else (prod_cats_raw[0] if prod_cats_raw else '')).lower()
+    cat_set = {c.lower() for c in prod_cats_raw}
+
+    prod_subs_raw = [s.subcategory.strip() for s in product.subcategories.all() if s.subcategory]
+    for s_name in split_tokens(product.subcategory):
+        if s_name.lower() not in [x.lower() for x in prod_subs_raw]:
+            prod_subs_raw.append(s_name)
+    sub_set = {s.lower() for s in prod_subs_raw}
+
+    candidates = list(
+        Product.objects.exclude(id=product.id)
+        .filter(~Q(status__in=['inactive', '0', 'disabled']))
+        .prefetch_related('variants', 'colors', 'ratings', 'categories', 'subcategories')
+        .order_by('-id')
+    )
+
+    scored = []
+    fallback_pool = []
+    for rp in candidates:
+        rp_str_cats = split_tokens(rp.category)
+        rp_cats = {c.categoriename.strip().lower() for c in rp.categories.all() if c.categoriename}
+        rp_cats.update(c.lower() for c in rp_str_cats)
+        rp_primary_cat = (rp_str_cats[0].lower() if rp_str_cats else (next(iter(rp_cats), '')))
+
+        rp_subs = {s.subcategory.strip().lower() for s in rp.subcategories.all() if s.subcategory}
+        rp_subs.update(s.lower() for s in split_tokens(rp.subcategory))
+
+        sub_overlap = len(sub_set & rp_subs)
+        cat_overlap = len(cat_set & rp_cats)
+        has_primary_cat = 1 if (primary_cat and primary_cat in rp_cats) else 0
+        exact_primary_match = 1 if (primary_cat and rp_primary_cat == primary_cat) else 0
+
+        if sub_overlap > 0 or cat_overlap > 0:
+            score = (
+                1 if sub_overlap > 0 else 0,
+                has_primary_cat,
+                exact_primary_match,
+                sub_overlap,
+                cat_overlap,
+                rp.id,
+            )
+            scored.append((score, rp))
+        else:
+            fallback_pool.append(rp)
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    picked = [rp for _, rp in scored[:limit]]
+
+    # Only pad up to 4 items if the product's category & subcategory have fewer than 4 items total
+    if len(picked) < 4:
+        for rp in fallback_pool:
+            if len(picked) >= 4:
+                break
+            picked.append(rp)
+
+    return [format_product_summary(rp) for rp in picked]
+
+
+# --------------------------------------------------------------------------
+# 1. TEST API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def test_api_view(request):
+    return JsonResponse({
+        'success': True,
+        'message': 'Omindri Django API Working Successfully',
+        'status': 'healthy'
+    })
+
+
+# --------------------------------------------------------------------------
+# 2. BOOTSTRAP API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def bootstrap_view(request):
+    try:
+        # Categories with subcategories & product counts
+        categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
+        categories_data = [format_category_data(cat) for cat in categories]
+
+        # Banners (Dynamic & Shuffled by Position)
+        desktop_banners = []
+        mobile_banners = []
+        all_banners_list = []
+        all_banners = Banner.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).order_by('position', 'id')
+
+        for b in all_banners:
+            normalized = format_banner_data(b)
+            all_banners_list.append(normalized)
+
+            dev = (b.devicetype or '').lower().strip()
+            if dev == 'mobile' or 'phone' in dev:
+                mobile_banners.append(normalized)
+            elif dev == 'desktop':
+                desktop_banners.append(normalized)
+            else:
+                # 'All' or unset: available for both desktop and mobile
+                desktop_banners.append(normalized)
+                mobile_banners.append(normalized)
+
+        # Ensure desktop & mobile have banners if any exist
+        if not desktop_banners and all_banners_list:
+            desktop_banners = list(all_banners_list)
+        if not mobile_banners and all_banners_list:
+            mobile_banners = list(all_banners_list)
+
+        # Canonical curation IDs matching live reference and homepageCanonical.js
+        canonical_trending_ids = [163, 243, 153, 262, 264, 220, 272, 168, 158, 244]
+        canonical_new_arrivals_ids = [205, 193, 251, 216, 219, 206, 250, 196, 223, 202]
+        canonical_rudraksha_ids = [159, 140, 158, 157, 150, 164, 153, 154, 152, 262]
+        canonical_energy_stone_ids = [266, 223, 192, 217, 249, 211, 244, 225, 243, 204]
+        canonical_popular_ids = [211, 246, 252, 224, 197, 245, 226, 134, 227, 190]
+        canonical_gifting_ids = [195, 200, 205, 204, 199, 209, 272, 270, 207, 202]
+        canonical_frame_ids = [268, 185, 209, 186, 187, 269, 227]
+        canonical_jaap_mala_ids = [173, 263, 180, 182, 197, 142, 171, 145]
+
+        active_products = list(Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings'))
+        prod_by_id = {p.id: p for p in active_products}
+
+        def get_ordered(ids, limit=10):
+            res = []
+            for i in ids:
+                if i in prod_by_id:
+                    res.append(format_product_summary(prod_by_id[i]))
+            if len(res) < limit:
+                for p in active_products:
+                    if p.id not in ids and len(res) < limit:
+                        res.append(format_product_summary(p))
+            return res[:limit]
+
+        trending_list = get_ordered(canonical_trending_ids, 10)
+        new_arrivals_list = get_ordered(canonical_new_arrivals_ids, 10)
+        rudraksha_list = get_ordered(canonical_rudraksha_ids, 10)
+        energy_stone_list = get_ordered(canonical_energy_stone_ids, 10)
+        popular_list = get_ordered(canonical_popular_ids, 10)
+        gifting_list = get_ordered(canonical_gifting_ids, 10)
+        frames_list = get_ordered(canonical_frame_ids, 7)
+        jaap_mala_list = get_ordered(canonical_jaap_mala_ids, 8)
+
+        curations = {
+            'trending': trending_list,
+            'newArrivals': new_arrivals_list,
+            'rudraksha': rudraksha_list,
+            'energyStones': energy_stone_list,
+            'popular': popular_list,
+            'gifting': gifting_list,
+            'frames': frames_list,
+            'sacredFrames': frames_list,
+            'jaapMala': jaap_mala_list,
+            'bestsellers': popular_list,
+            # Backwards-compatible keys
+            'trending_products': trending_list,
+            'best_sellers': popular_list,
+            'sacred_rudraksha': rudraksha_list,
+            'gemstones': energy_stone_list,
+            'vedic_yantras_idols': frames_list,
+        }
+
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'categories': categories_data,
+                'banners': {
+                    'desktop': desktop_banners,
+                    'mobile': mobile_banners,
+                    'all': all_banners_list,
+                },
+                'curations': curations,
+                'store_info': {
+                    'name': 'Omindri',
+                    'phone': '+91 75992 55633',
+                    'email': 'support@omindri.com',
+                    'tagline': 'Consecrated Vedic & Sacred Rudraksha',
+                }
+            }
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 3. STORE PRODUCTS API VIEW (and Products API)
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_products_view(request):
+    try:
+        data = parse_request_data(request)
+        action = data.get('action') or request.GET.get('action')
+
+        # 0. Submit Rating / Review
+        if request.method == 'POST' and action == 'submit_rating':
+            pid = int(data.get('pid') or 0)
+            if not pid:
+                return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
+
+            product = Product.objects.filter(id=pid).first()
+            if not product:
+                return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+            user_id = request.session.get('user_id') or 'guest'
+            user_name = (data.get('user_name') or 'Devotee').strip()
+            rating_val = max(1, min(5, int(data.get('rating') or 5)))
+            review_text = (data.get('review') or '').strip()
+
+            ProductRating.objects.create(
+                product=product,
+                user_id=str(user_id),
+                user_name=user_name,
+                rating=rating_val,
+                review=review_text
+            )
+
+            return JsonResponse({
+                'success': True,
+                'message': 'Thank you! Your sacred review and rating has been submitted.'
+            }, status=201)
+
+        # 1. Single Product Detail (?id=<pid>)
+        product_id = request.GET.get('id')
+        if product_id:
+            pid = int(product_id)
+            product = (
+                Product.objects.filter(id=pid)
+                .prefetch_related('variants', 'colors', 'ratings', 'categories', 'subcategories')
+                .first()
+            )
+            if not product:
+                return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+            # Colors & Gallery
+            colors_data = []
+            gallery = []
+            for c in product.colors.all():
+                if c.main_image:
+                    gallery.append(c.main_image)
+                for i in range(1, 7):
+                    g = getattr(c, f'gallery{i}', '')
+                    if g:
+                        gallery.append(g)
+                colors_data.append({
+                    'id': c.id,
+                    'color_name': c.color_name,
+                    'main_image': c.main_image,
+                    'gallery1': c.gallery1,
+                    'gallery2': c.gallery2,
+                    'gallery3': c.gallery3,
+                    'gallery4': c.gallery4,
+                    'gallery5': c.gallery5,
+                    'gallery6': c.gallery6,
+                    'video': c.video,
+                })
+            # Deduplicate gallery
+            gallery = list(dict.fromkeys(gallery))
+
+            # Variants
+            variants_data = []
+            for v in product.variants.all():
+                saleprice = float(v.saleprice)
+                mrp = float(v.mrp) if v.mrp else saleprice
+                variants_data.append({
+                    'id': v.id,
+                    'saleprice': saleprice,
+                    'mrp': mrp,
+                    'discount': float(v.discount or 0),
+                    'quantity': v.quantity,
+                    'weight_unit': v.weight_unit,
+                    'title': v.weight_unit or 'Standard',
+                    'sku': v.sku or f"SKU-{product.id}-{v.id}",
+                })
+
+            # Ratings & Reviews
+            ratings = list(product.ratings.all().order_by('-created_at'))
+            total_ratings = len(ratings)
+            avg_rating = round(sum(r.rating for r in ratings) / total_ratings, 1) if total_ratings else 5.0
+            reviews_data = [{
+                'id': r.id,
+                'user_name': r.user_name,
+                'rating': r.rating,
+                'review': r.review,
+                'image': r.image,
+                'created_at': r.created_at.strftime('%Y-%m-%d %H:%M:%S'),
+            } for r in ratings[:20]]
+
+            # Dynamic category + subcategory recommended products
+            related_products = get_recommended_products(product, limit=8)
+
+            first_variant = variants_data[0] if variants_data else {'saleprice': 0.0, 'mrp': 0.0, 'discount': 0.0}
+
+            product_data = {
+                'id': product.id,
+                'productname': product.productname,
+                'title': product.productname,
+                'productshortdescription': product.productshortdescription,
+                'productlongdescription': product.productlongdescription,
+                'category': product.category,
+                'category_id': product.category_id,
+                'subcategory': product.subcategory,
+                'categories': [{'id': c.id, 'name': c.categoriename} for c in product.categories.all()],
+                'subcategories': [{'id': s.id, 'name': s.subcategory, 'category_id': s.category_id} for s in product.subcategories.all()],
+                'product_type': product.product_type,
+                'buy_purpose': product.buy_purpose,
+                'variant_label_1': product.variant_label_1 or 'Bead Size / Variant',
+                'variant_label_2': product.variant_label_2 or 'Color / Metal',
+                'status': product.status,
+                'colors': colors_data,
+                'variants': variants_data,
+                'saleprice': first_variant['saleprice'],
+                'mrp': first_variant['mrp'],
+                'discount': first_variant['discount'],
+                'main_image': gallery[0] if gallery else '',
+                'image': gallery[0] if gallery else '',
+                'image_url': f"uploaded_img/{gallery[0]}" if gallery else '',
+                'gallery': gallery,
+                'rating_summary': {
+                    'avg_rating': avg_rating,
+                    'total_ratings': total_ratings or 15,
+                },
+                'reviews': reviews_data,
+                'related_products': related_products,
+            }
+            return JsonResponse({
+                'success': True,
+                'data': product_data,
+                'product': product_data,
+            })
+
+        # 2. Product Catalog List with Filtering & Sorting
+        qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings')
+
+        cat_raw = (request.GET.get('category') or request.GET.get('category_id') or '').strip()
+        if cat_raw and cat_raw.lower() not in ['all', 'collection', '']:
+            clean_slug = cat_raw.lower().replace('_', ' ').replace('-', ' ').strip()
+            cat_obj = Category.objects.filter(
+                Q(categoriename__iexact=cat_raw) |
+                Q(categoriename__iexact=clean_slug) |
+                Q(id=int(cat_raw) if cat_raw.isdigit() else -1)
+            ).first()
+            if clean_slug in ['jaap mala', 'jaap', 'jaapmala']:
+                qs = qs.filter(Q(subcategory__icontains='Jaap Mala') | Q(productname__icontains='Jaap Mala') | Q(category__icontains='Mala') | Q(categories__categoriename__icontains='Mala'))
+            elif clean_slug in ['rudraksha', '67']:
+                qs = qs.filter(Q(categories__id=67) | Q(category__icontains='Rudraksha') | Q(category_id__contains='67') | Q(productname__icontains='Rudraksha'))
+            elif clean_slug in ['energy stone', 'energy', 'stone', '68']:
+                qs = qs.filter(Q(categories__id=68) | Q(category__icontains='Energy Stone') | Q(category_id__contains='68') | Q(product_type__icontains='Energy Stone'))
+            elif clean_slug in ['mala', '65']:
+                qs = qs.filter(Q(categories__id=65) | Q(category__icontains='Mala') | Q(category_id__contains='65') | Q(product_type__icontains='Mala'))
+            elif clean_slug in ['frames', 'frame', 'fram', '69']:
+                qs = qs.filter(Q(categories__id=69) | Q(category__icontains='Frames') | Q(category_id__contains='69') | Q(productname__icontains='Frame'))
+            elif clean_slug in ['gifting', 'gift', '70']:
+                qs = qs.filter(Q(categories__id=70) | Q(category__icontains='Gifting') | Q(category_id__contains='70') | Q(productname__icontains='Gift'))
+            elif clean_slug in ['idol', 'idols', '71']:
+                qs = qs.filter(Q(categories__id=71) | Q(category__icontains='Idol') | Q(category_id__contains='71') | Q(productname__icontains='Idol'))
+            elif clean_slug in ['rakhi', '72']:
+                qs = qs.filter(Q(categories__id=72) | Q(category__icontains='Rakhi') | Q(category_id__contains='72') | Q(productname__icontains='Rakhi'))
+            elif cat_obj:
+                qs = qs.filter(Q(categories=cat_obj) | Q(category__icontains=cat_obj.categoriename) | Q(category_id__contains=str(cat_obj.id)))
+            else:
+                qs = qs.filter(Q(categories__categoriename__icontains=clean_slug) | Q(category__icontains=clean_slug) | Q(category_id__icontains=clean_slug) | Q(category__icontains=cat_raw))
+
+        subcat = (request.GET.get('subcategory') or '').strip()
+        if subcat and subcat.lower() not in ['all', 'all available idol products']:
+            clean_sub = subcat.replace('_', ' ').replace('-', ' ').strip()
+            qs = qs.filter(
+                Q(subcategories__subcategory__icontains=clean_sub) |
+                Q(subcategory__icontains=clean_sub) |
+                Q(subcategory__icontains=subcat) |
+                Q(metakeyword__icontains=clean_sub) |
+                Q(productname__icontains=clean_sub)
+            )
+
+        ptype = (request.GET.get('type') or request.GET.get('product_type') or '').strip()
+        if ptype and ptype.lower() not in ['all']:
+            clean_type = ptype.lower().strip()
+            qs = qs.filter(
+                Q(product_type__icontains=ptype) |
+                Q(product_type__icontains=clean_type) |
+                Q(buy_purpose__icontains=ptype) |
+                Q(metakeyword__icontains=ptype)
+            )
+
+        purpose = (request.GET.get('purpose') or request.GET.get('buy_purpose') or '').strip()
+        if purpose and purpose.lower() not in ['all']:
+            qs = qs.filter(Q(buy_purpose__icontains=purpose) | Q(metakeyword__icontains=purpose))
+
+        search = (request.GET.get('search') or '').strip()
+        if search:
+            qs = qs.filter(
+                Q(productname__icontains=search) |
+                Q(productshortdescription__icontains=search) |
+                Q(category__icontains=search) |
+                Q(subcategory__icontains=search) |
+                Q(metakeyword__icontains=search)
+            )
+
+        price_filter = {}
+        min_price = request.GET.get('min_price')
+        if min_price is not None and str(min_price).strip() != '':
+            try:
+                min_val = float(str(min_price).strip())
+                if min_val >= 0:
+                    price_filter['variants__saleprice__gte'] = min_val
+            except (ValueError, TypeError):
+                pass
+
+        max_price = request.GET.get('max_price')
+        if max_price is not None and str(max_price).strip() != '':
+            try:
+                max_val = float(str(max_price).strip())
+                if max_val > 0:
+                    price_filter['variants__saleprice__lte'] = max_val
+            except (ValueError, TypeError):
+                pass
+
+        if price_filter:
+            qs = qs.filter(**price_filter).distinct()
+
+        # Deduplicate results from M2M queries
+        qs = qs.distinct()
+
+        # Sorting
+        sort = request.GET.get('sort', 'newest')
+        if sort == 'price_low':
+            qs = qs.annotate(min_price_val=Min('variants__saleprice')).order_by('min_price_val')
+        elif sort == 'price_high':
+            qs = qs.annotate(max_price_val=Max('variants__saleprice')).order_by('-max_price_val')
+        elif sort in ['popular', 'popularity']:
+            qs = qs.annotate(num_ratings=Count('ratings')).order_by('-num_ratings', '-id')
+        else:
+            qs = qs.order_by('-id')
+
+        # Pagination
+        page = int(request.GET.get('page') or 1)
+        limit = int(request.GET.get('limit') or 40)
+        paginator = Paginator(qs, limit)
+        current_page = paginator.get_page(page)
+
+        products_list = [format_product_summary(p) for p in current_page.object_list]
+
+        # 4 Special products for category page side highlights
+        special_qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings')[:4]
+        special_products = [format_product_summary(sp) for sp in special_qs]
+
+        result_payload = {
+            'total': paginator.count,
+            'page': page,
+            'limit': limit,
+            'total_pages': paginator.num_pages,
+            'max_price': 50000,
+            'special_products': special_products,
+            'products': products_list
+        }
+
+        return JsonResponse({
+            'success': True,
+            'data': result_payload,
+            'products': products_list,
+            'total': paginator.count,
+            'page': page,
+            'limit': limit,
+            'total_pages': paginator.num_pages,
+            'special_products': special_products,
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 4. STORE CATEGORIES API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_categories_view(request):
+    try:
+        categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
+        categories_data = [format_category_data(cat) for cat in categories]
+
+        return JsonResponse({'success': True, 'categories': categories_data})
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 5. STORE BANNERS API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_banners_view(request):
+    try:
+        desktop_banners = []
+        mobile_banners = []
+        all_banners_list = []
+
+        banners = Banner.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).order_by('position', 'id')
+        for b in banners:
+            normalized = format_banner_data(b)
+            all_banners_list.append(normalized)
+
+            dev = (b.devicetype or '').lower().strip()
+            if dev == 'mobile' or 'phone' in dev:
+                mobile_banners.append(normalized)
+            elif dev == 'desktop':
+                desktop_banners.append(normalized)
+            else:
+                desktop_banners.append(normalized)
+                mobile_banners.append(normalized)
+
+        if not desktop_banners and all_banners_list:
+            desktop_banners = list(all_banners_list)
+        if not mobile_banners and all_banners_list:
+            mobile_banners = list(all_banners_list)
+
+        return JsonResponse({
+            'success': True,
+            'banners': {
+                'desktop': desktop_banners,
+                'mobile': mobile_banners,
+                'all': all_banners_list
+            }
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 6. STORE AUTH API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_auth_view(request):
+    try:
+        data = parse_request_data(request)
+        action = data.get('action') or request.GET.get('action') or 'check'
+
+        # 1. CHECK
+        if action == 'check':
+            user_id = request.session.get('user_id')
+            if user_id:
+                user = UserAccount.objects.filter(id=user_id).first()
+                if user:
+                    return JsonResponse({
+                        'success': True,
+                        'authenticated': True,
+                        'user': {
+                            'id': user.id,
+                            'name': user.name,
+                            'number': user.number,
+                            'email': user.email,
+                            'accountnumber': user.accountnumber,
+                            'ifsccode': user.ifsccode,
+                            'bankname': user.bankname,
+                        }
+                    })
+            return JsonResponse({'success': True, 'authenticated': False, 'user': None})
+
+        # 2. LOGIN
+        if action == 'login':
+            number = (data.get('number') or '').strip()
+            password = (data.get('password') or '').strip()
+            if not number or not password:
+                return JsonResponse({'success': False, 'error': 'Mobile number and password are required'}, status=400)
+
+            hashed = hash_password(password)
+            user = UserAccount.objects.filter(number=number).filter(Q(password=hashed) | Q(password=password)).first()
+            if user:
+                request.session['user_id'] = user.id
+                request.session['user_name'] = user.name
+                request.session['user_number'] = user.number
+                request.session['user_email'] = user.email
+
+                return JsonResponse({
+                    'success': True,
+                    'message': f"Welcome back, {user.name}!",
+                    'user': {
+                        'id': user.id,
+                        'name': user.name,
+                        'number': user.number,
+                        'email': user.email,
+                    }
+                })
+            else:
+                return JsonResponse({'success': False, 'error': 'Invalid mobile number or password'}, status=401)
+
+        # 3. REGISTER
+        if action == 'register':
+            name = (data.get('name') or '').strip()
+            email = (data.get('email') or '').strip()
+            number = (data.get('number') or '').strip()
+            password = (data.get('password') or '').strip()
+
+            if not name or not email or not number or not password:
+                return JsonResponse({'success': False, 'error': 'All fields are required'}, status=400)
+
+            if UserAccount.objects.filter(number=number).exists():
+                return JsonResponse({'success': False, 'error': 'An account with this mobile number already exists'}, status=409)
+
+            hashed = hash_password(password)
+            user = UserAccount.objects.create(
+                name=name,
+                email=email,
+                number=number,
+                password=hashed
+            )
+
+            request.session['user_id'] = user.id
+            request.session['user_name'] = user.name
+            request.session['user_number'] = user.number
+            request.session['user_email'] = user.email
+
+            return JsonResponse({
+                'success': True,
+                'message': 'Registration successful! Welcome to Omindri.',
+                'user': {
+                    'id': user.id,
+                    'name': user.name,
+                    'number': user.number,
+                    'email': user.email,
+                }
+            }, status=201)
+
+        # 4. LOGOUT
+        if action == 'logout':
+            request.session.flush()
+            return JsonResponse({'success': True, 'message': 'Logged out successfully'})
+
+        # 5. UPDATE PROFILE
+        if action == 'update_profile':
+            user_id = request.session.get('user_id')
+            if not user_id:
+                return JsonResponse({'success': False, 'error': 'Please login first'}, status=401)
+
+            user = UserAccount.objects.filter(id=user_id).first()
+            if not user:
+                return JsonResponse({'success': False, 'error': 'User not found'}, status=404)
+
+            user.name = (data.get('name') or user.name).strip()
+            user.email = (data.get('email') or user.email).strip()
+            user.number = (data.get('number') or user.number).strip()
+            user.accountnumber = (data.get('accountnumber') or user.accountnumber).strip()
+            user.ifsccode = (data.get('ifsccode') or user.ifsccode).strip()
+            user.bankname = (data.get('bankname') or user.bankname).strip()
+            user.save()
+
+            request.session['user_name'] = user.name
+
+            return JsonResponse({
+                'success': True,
+                'message': 'Profile updated successfully',
+                'user': {
+                    'id': user.id,
+                    'name': user.name,
+                    'email': user.email,
+                    'number': user.number,
+                    'accountnumber': user.accountnumber,
+                    'ifsccode': user.ifsccode,
+                    'bankname': user.bankname,
+                }
+            })
+
+        return JsonResponse({'success': False, 'error': 'Invalid action'}, status=400)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 7. STORE CART API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_cart_view(request):
+    try:
+        identifier = get_identifier(request)
+        data = parse_request_data(request)
+        action = data.get('action') or request.GET.get('action') or 'get'
+
+        # 1. ADD
+        if request.method == 'POST' and action == 'add':
+            pid = int(data.get('pid') or data.get('product_id') or 0)
+            variant_id = int(data.get('variant_id') or 0)
+            qty = max(1, int(data.get('quantity') or 1))
+
+            if not pid:
+                return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
+
+            product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+            if not product:
+                return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+            variant = None
+            if variant_id:
+                variant = product.variants.filter(id=variant_id).first()
+            if not variant:
+                variant = product.variants.first()
+
+            color = product.colors.first()
+            main_img = color.main_image if color else ''
+            saleprice = variant.saleprice if variant else Decimal('0.00')
+            mrp = variant.mrp if variant and variant.mrp else saleprice
+            v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
+
+            existing = CartItem.objects.filter(user_id=identifier, product=product, variant_text=v_text).first()
+            if existing:
+                existing.quantity += qty
+                existing.save()
+            else:
+                CartItem.objects.create(
+                    user_id=identifier,
+                    product=product,
+                    variant_id=variant.id if variant else 0,
+                    productname=product.productname,
+                    saleprice=saleprice,
+                    mrp=mrp,
+                    quantity=qty,
+                    variant_text=v_text,
+                    main_images=main_img
+                )
+
+        # 2. UPDATE
+        elif request.method == 'POST' and action == 'update':
+            cart_id = int(data.get('cart_id') or 0)
+            qty = int(data.get('quantity') or 0)
+            if cart_id:
+                if qty <= 0:
+                    CartItem.objects.filter(id=cart_id, user_id=identifier).delete()
+                else:
+                    CartItem.objects.filter(id=cart_id, user_id=identifier).update(quantity=qty)
+
+        # 3. REMOVE
+        elif request.method == 'POST' and action == 'remove':
+            cart_id = int(data.get('cart_id') or 0)
+            if cart_id:
+                CartItem.objects.filter(id=cart_id, user_id=identifier).delete()
+
+        # 4. CLEAR
+        elif request.method == 'POST' and action == 'clear':
+            CartItem.objects.filter(user_id=identifier).delete()
+
+        # 5. RETURN CURRENT CART STATE
+        cart_items = CartItem.objects.filter(user_id=identifier).order_by('-id')
+        items_data = []
+        subtotal = Decimal('0.00')
+        total_mrp = Decimal('0.00')
+        total_items = 0
+
+        for item in cart_items:
+            item_total = item.saleprice * item.quantity
+            item_mrp = (item.mrp if item.mrp and item.mrp > 0 else item.saleprice) * item.quantity
+            subtotal += item_total
+            total_mrp += item_mrp
+            total_items += item.quantity
+            img = item.main_images or ''
+            items_data.append({
+                'id': item.id,
+                'pid': item.product_id,
+                'product_id': item.product_id,
+                'variant_id': item.variant_id,
+                'productname': item.productname,
+                'name': item.productname,
+                'saleprice': float(item.saleprice),
+                'price': float(item.saleprice),
+                'mrp': float(item.mrp if item.mrp and item.mrp > 0 else item.saleprice),
+                'quantity': item.quantity,
+                'variant_text': item.variant_text,
+                'main_images': img,
+                'image': img,
+                'image_url': f"uploaded_img/{img}" if img else '',
+                'line_total': float(item_total),
+                'total': float(item_total),
+            })
+
+        free_threshold = Decimal('999.00')
+        shipping = Decimal('70.00') if (0 < subtotal < free_threshold) else Decimal('0.00')
+        savings = max(Decimal('0.00'), total_mrp - subtotal)
+        final_total = subtotal + shipping
+
+        return JsonResponse({
+            'success': True,
+            'cart': {
+                'items': items_data,
+                'total_items': total_items,
+                'item_count': total_items,
+                'subtotal': float(subtotal),
+                'total_mrp': float(total_mrp),
+                'savings': float(savings),
+                'shipping': float(shipping),
+                'shipping_fee': float(shipping),
+                'free_shipping_threshold': float(free_threshold),
+                'free_shipping_eligible': subtotal >= free_threshold,
+                'total': float(final_total),
+                'grand_total': float(final_total),
+            }
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 8. STORE ORDERS API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_orders_view(request):
+    try:
+        identifier = get_identifier(request)
+        data = parse_request_data(request)
+        action = data.get('action') or request.GET.get('action') or 'get_orders'
+
+        # 1. PLACE ORDER
+        if action == 'place_order':
+            user_id = request.session.get('user_id') or '0'
+            name = (data.get('name') or request.session.get('user_name') or '').strip()
+            number = (data.get('number') or request.session.get('user_number') or '').strip()
+            email = (data.get('email') or request.session.get('user_email') or '').strip()
+            method = (data.get('method') or 'cash on delivery').strip().lower()
+            address = (data.get('address') or '').strip()
+
+            if not name or not number or not address:
+                return JsonResponse({'success': False, 'error': 'Name, phone number, and delivery address are required'}, status=400)
+
+            cart_items = list(CartItem.objects.filter(user_id=identifier))
+            if not cart_items:
+                return JsonResponse({'success': False, 'error': 'Your cart is empty'}, status=400)
+
+            subtotal = Decimal('0.00')
+            prod_names = []
+            for ci in cart_items:
+                subtotal += (ci.saleprice * ci.quantity)
+                prod_names.append(f"{ci.productname} ({ci.quantity})")
+
+            shipping = Decimal('70.00') if (0 < subtotal < Decimal('999.00')) else Decimal('0.00')
+            total_price = subtotal + shipping
+            total_products_str = ', '.join(prod_names)
+
+            order = Order.objects.create(
+                user_id=str(user_id),
+                name=name,
+                number=number,
+                email=email,
+                method=method,
+                address=address,
+                total_products=total_products_str,
+                total_price=total_price,
+                payment_status='pending'
+            )
+
+            for ci in cart_items:
+                OrderItem.objects.create(
+                    order=order,
+                    product_id=ci.product_id,
+                    product_name=ci.productname,
+                    price=ci.saleprice,
+                    quantity=ci.quantity,
+                    variant_text=ci.variant_text,
+                    product_image=ci.main_images
+                )
+
+            # Clear cart on COD
+            if 'cash' in method or 'cod' in method:
+                CartItem.objects.filter(user_id=identifier).delete()
+                return JsonResponse({
+                    'success': True,
+                    'order_id': order.id,
+                    'method': 'cash on delivery',
+                    'total_price': float(total_price),
+                    'message': 'Order placed successfully! Cash on delivery selected.'
+                }, status=201)
+
+            # Online Payment
+            merchant_order_id = f"ORD_{order.id}_{int(time.time())}"
+            return JsonResponse({
+                'success': True,
+                'order_id': order.id,
+                'method': 'online payment',
+                'merchant_order_id': merchant_order_id,
+                'redirect_url': f"/order-complete?order_id={order.id}"
+            })
+
+        # 2. GET USER ORDERS
+        if action == 'get_orders':
+            user_id = request.session.get('user_id')
+            if not user_id:
+                return JsonResponse({'success': False, 'error': 'Please login to view orders'}, status=401)
+
+            orders = Order.objects.filter(user_id=str(user_id)).prefetch_related('items').order_by('-id')
+            orders_data = []
+            for o in orders:
+                items = [{
+                    'id': it.id,
+                    'product_id': it.product_id,
+                    'product_name': it.product_name,
+                    'price': float(it.price),
+                    'quantity': it.quantity,
+                    'variant_text': it.variant_text,
+                    'product_image': it.product_image,
+                    'image_url': f"uploaded_img/{it.product_image}" if it.product_image else '',
+                } for it in o.items.all()]
+
+                orders_data.append({
+                    'id': o.id,
+                    'user_id': o.user_id,
+                    'name': o.name,
+                    'number': o.number,
+                    'email': o.email,
+                    'method': o.method,
+                    'address': o.address,
+                    'total_products': o.total_products,
+                    'total_price': float(o.total_price),
+                    'payment_status': o.payment_status,
+                    'placed_on': o.placed_on.strftime('%Y-%m-%d %H:%M:%S'),
+                    'items': items,
+                })
+
+            return JsonResponse({'success': True, 'orders': orders_data})
+
+        # 3. TRACK ORDER
+        if action == 'track_order':
+            track_id = (data.get('order_id') or request.GET.get('order_id') or '').strip()
+            phone = (data.get('phone') or request.GET.get('phone') or '').strip()
+
+            if not track_id:
+                return JsonResponse({'success': False, 'error': 'Order ID is required'}, status=400)
+
+            # Extract numeric id
+            numeric_id = ''.join(filter(str.isdigit, track_id)) or track_id
+            order_filter = Q(id=numeric_id) if numeric_id.isdigit() else Q(id=0)
+            if phone:
+                order_filter &= Q(number__icontains=phone)
+
+            order = Order.objects.filter(order_filter).prefetch_related('items').first()
+            if not order:
+                return JsonResponse({'success': False, 'error': 'Order not found. Please check Order ID.'}, status=404)
+
+            items = [{
+                'product_name': it.product_name,
+                'price': float(it.price),
+                'quantity': it.quantity,
+                'variant_text': it.variant_text,
+                'image_url': f"uploaded_img/{it.product_image}" if it.product_image else '',
+            } for it in order.items.all()]
+
+            return JsonResponse({
+                'success': True,
+                'order': {
+                    'id': order.id,
+                    'placed_on': order.placed_on.strftime('%Y-%m-%d'),
+                    'payment_status': order.payment_status,
+                    'method': order.method,
+                    'total_price': float(order.total_price),
+                    'address': order.address,
+                    'items': items,
+                }
+            })
+
+        return JsonResponse({'success': False, 'error': 'Invalid action'}, status=400)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 9. STORE WISHLIST API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_wishlist_view(request):
+    try:
+        identifier = get_identifier(request)
+        data = parse_request_data(request)
+        action = data.get('action') or request.GET.get('action') or 'get'
+
+        pid = int(data.get('pid') or 0)
+
+        if request.method == 'POST':
+            if action == 'add' and pid > 0:
+                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                if product:
+                    color = product.colors.first()
+                    main_img = color.main_image if color else ''
+                    variant = product.variants.first()
+                    saleprice = variant.saleprice if variant else Decimal('0.00')
+
+                    WishlistItem.objects.get_or_create(
+                        user_id=identifier,
+                        product=product,
+                        defaults={
+                            'productname': product.productname,
+                            'saleprice': saleprice,
+                            'main_image': main_img
+                        }
+                    )
+            elif action == 'remove' and pid > 0:
+                WishlistItem.objects.filter(user_id=identifier, product_id=pid).delete()
+            elif action == 'toggle' and pid > 0:
+                existing = WishlistItem.objects.filter(user_id=identifier, product_id=pid).first()
+                if existing:
+                    existing.delete()
+                else:
+                    product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                    if product:
+                        color = product.colors.first()
+                        main_img = color.main_image if color else ''
+                        variant = product.variants.first()
+                        saleprice = variant.saleprice if variant else Decimal('0.00')
+
+                        WishlistItem.objects.create(
+                            user_id=identifier,
+                            product=product,
+                            productname=product.productname,
+                            saleprice=saleprice,
+                            main_image=main_img
+                        )
+
+        # Return wishlist items
+        items = WishlistItem.objects.filter(user_id=identifier).select_related('product')
+        wishlist_data = []
+        for w in items:
+            img = w.main_image or ''
+            wishlist_data.append({
+                'id': w.id,
+                'pid': w.product_id,
+                'product_id': w.product_id,
+                'productname': w.productname,
+                'saleprice': float(w.saleprice),
+                'main_image': img,
+                'image': img,
+                'image_url': f"uploaded_img/{img}" if img else '',
+            })
+
+        return JsonResponse({
+            'success': True,
+            'wishlist': wishlist_data,
+            'count': len(wishlist_data)
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 10. STORE SEARCH API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_search_view(request):
+    try:
+        q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+        if not q:
+            return JsonResponse({'success': True, 'results': [], 'products': []})
+
+        qs = Product.objects.filter(
+            Q(productname__icontains=q) |
+            Q(productshortdescription__icontains=q) |
+            Q(category__icontains=q) |
+            Q(subcategory__icontains=q) |
+            Q(metakeyword__icontains=q)
+        ).filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors')[:20]
+
+        results = [format_product_summary(p) for p in qs]
+
+        return JsonResponse({
+            'success': True,
+            'query': q,
+            'total': len(results),
+            'results': results,
+            'products': results,
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 11. VERIFY STONE API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def verify_stone_view(request):
+    try:
+        data = parse_request_data(request)
+        product_name = (data.get('product_name') or '').strip()
+        batch_number = (data.get('batch_number') or '').strip()
+
+        if not product_name or not batch_number:
+            return JsonResponse({
+                'success': False,
+                'error': 'Please provide both Product Name and Batch Number to verify certificate.'
+            }, status=400)
+
+        cert = StoneAuthenticity.objects.filter(
+            Q(product_name__icontains=product_name) & Q(batch_number__iexact=batch_number)
+        ).first()
+
+        if cert:
+            img = cert.certificate_image or 'about-1.jpg'
+            cert_dict = {
+                'product_name': cert.product_name,
+                'batch_number': cert.batch_number,
+                'certificate_number': cert.certificate_number,
+                'lab_name': cert.lab_name,
+                'gem_origin': cert.gem_origin,
+                'authenticity_grade': cert.authenticity_grade,
+                'verified_date': cert.verified_date.strftime('%Y-%m-%d'),
+                'certificate_image': f"uploaded_img/{img}",
+            }
+            return JsonResponse({
+                'success': True,
+                'verified': True,
+                'data': cert_dict,
+                'certificate': cert_dict
+            })
+        else:
+            return JsonResponse({
+                'success': False,
+                'verified': False,
+                'error': f"No certified record found for batch '{batch_number}' with product '{product_name}'. Please verify the details on your Omindri authenticity card."
+            }, status=404)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 12. CONTACT API VIEW
+# --------------------------------------------------------------------------
+@csrf_exempt
+def contact_view(request):
+    try:
+        if request.method == 'POST':
+            data = parse_request_data(request)
+            name = (data.get('name') or '').strip()
+            email = (data.get('email') or '').strip()
+            phone = (data.get('phone') or '').strip()
+            subject = (data.get('subject') or 'General Inquiry').strip()
+            message = (data.get('message') or '').strip()
+
+            if not name or not email or not message:
+                return JsonResponse({'success': False, 'error': 'Name, email and message are required.'}, status=400)
+
+            ContactMessage.objects.create(
+                name=name,
+                email=email,
+                phone=phone,
+                subject=subject,
+                message=message
+            )
+
+            return JsonResponse({
+                'success': True,
+                'message': 'Thank you! Your message has been received by our support team.'
+            }, status=201)
+
+        return JsonResponse({'success': False, 'error': 'Method not allowed'}, status=405)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
+# 13. BLOGS API VIEW
+# --------------------------------------------------------------------------
+def format_blog_data(b, include_content=False):
+    """Serialize Blog instance for blog grid and detail views."""
+    img_url = ''
+    if b.cover_image:
+        img_url = f"uploaded_img/{b.cover_image.name}"
+    elif b.image:
+        img_url = b.image
+
+    payload = {
+        'id': b.id,
+        'title': b.title,
+        'slug': b.slug,
+        'category': b.category,
+        'author': b.author or 'Omindri Editorial',
+        'read_time': b.read_time or '3 min read',
+        'image': img_url,
+        'image_url': img_url,
+        'excerpt': b.excerpt,
+        'is_featured': b.is_featured,
+        'published_date': b.created_at.strftime('%b %d, %Y') if b.created_at else '',
+        'created_at': b.created_at.isoformat() if b.created_at else '',
+    }
+    if include_content:
+        payload['content'] = b.content
+    return payload
+
+
+@csrf_exempt
+def store_blogs_view(request):
+    try:
+        active_qs = Blog.objects.filter(status='active').order_by('-is_featured', '-created_at', '-id')
+
+        slug = (request.GET.get('slug') or '').strip()
+        blog_id = (request.GET.get('id') or '').strip()
+        if slug or blog_id:
+            post = active_qs.filter(slug=slug).first() if slug else active_qs.filter(id=int(blog_id)).first()
+            if not post:
+                return JsonResponse({'success': False, 'error': 'Blog article not found'}, status=404)
+
+            related_qs = active_qs.exclude(id=post.id)
+            same_cat = list(related_qs.filter(category__iexact=post.category)[:3])
+            if len(same_cat) < 3:
+                seen_ids = {p.id for p in same_cat}
+                for extra in related_qs:
+                    if extra.id not in seen_ids:
+                        same_cat.append(extra)
+                    if len(same_cat) >= 3:
+                        break
+
+            return JsonResponse({
+                'success': True,
+                'blog': format_blog_data(post, include_content=True),
+                'related_blogs': [format_blog_data(r) for r in same_cat],
+            })
+
+        cat_filter = (request.GET.get('category') or '').strip()
+        list_qs = active_qs.filter(category__iexact=cat_filter) if cat_filter and cat_filter.lower() != 'all' else active_qs
+        categories = list(active_qs.values_list('category', flat=True).distinct())
+
+        return JsonResponse({
+            'success': True,
+            'blogs': [format_blog_data(b) for b in list_qs],
+            'categories': [c for c in categories if c],
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)

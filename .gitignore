@@ -1,0 +1,69 @@
+# ==========================================================================
+# OMINDRI DJANGO BACKEND .gitignore
+# ==========================================================================
+
+# Virtual Environments
+env/
+venv/
+.venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Environment & Local Secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+local_settings.py
+
+# Databases (keep local & live server databases completely separate)
+db.sqlite3
+db.sqlite3-journal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# Django Migrations (keep __init__.py so Django recognizes migration packages)
+*/migrations/*.py
+!*/migrations/__init__.py
+*/migrations/*.pyc
+
+# Python Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+*.egg
+.installed.cfg
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Django Collected Static Files (regenerated via collectstatic on server)
+/static/
+staticfiles/
+
+# Logs & Test Artifacts
+*.log
+logs/
+.coverage
+.coverage.*
+htmlcov/
+nosetests.xml
+coverage.xml
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

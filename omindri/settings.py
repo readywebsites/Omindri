@@ -1,0 +1,209 @@
+"""
+Django settings for omindri project.
+Supports both Local Development (127.0.0.1:8000) and Live Production (omindri.com)
+with independent databases, CORS, CSRF, and dist template serving.
+"""
+
+from pathlib import Path
+import os
+
+# Build paths inside the project like this: BASE_DIR / 'subdir'.
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(env_path: Path):
+    """Lightweight .env loader (no external dependency required)."""
+    if not env_path.exists():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+# Load optional backend/.env (local or live server overrides)
+_load_dotenv(BASE_DIR / '.env')
+
+
+def _csv_env(name: str, default=None):
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return list(default or [])
+    return [item.strip() for item in raw.split(',') if item.strip()]
+
+
+# Environment & Domain Configuration
+DJANGO_ENV = os.environ.get('DJANGO_ENV', 'development').strip().lower()
+IS_PRODUCTION = DJANGO_ENV == 'production'
+LIVE_DOMAIN = os.environ.get('LIVE_DOMAIN', 'omindri.biz499.com').strip().lower().removeprefix('https://').removeprefix('http://').rstrip('/')
+EXTRA_LIVE_DOMAINS = ['omindri.biz499.com', 'omindri.com']
+
+# React Build Directory:
+# Prefer backend/dist (deployed alongside backend), fallback to react-frontend/dist
+_BACKEND_DIST_DIR = BASE_DIR / 'dist'
+_FRONTEND_DIST_DIR = BASE_DIR.parent / 'react-frontend' / 'dist'
+REACT_DIST_DIR = _BACKEND_DIST_DIR if (_BACKEND_DIST_DIR / 'index.html').exists() else _FRONTEND_DIST_DIR
+
+# Security
+SECRET_KEY = os.environ.get(
+    'DJANGO_SECRET_KEY',
+    'django-insecure-^i5g(bkqnvy3u#_7tw9s-6e&h@%nmb4x=7^wgl=7lo%9^3=l*$',
+)
+DEBUG = os.environ.get('DJANGO_DEBUG', 'False' if IS_PRODUCTION else 'True').strip().lower() in ('1', 'true', 'yes', 'on')
+
+_all_live_domains = list(dict.fromkeys([LIVE_DOMAIN] + EXTRA_LIVE_DOMAINS))
+_default_allowed_hosts = ['127.0.0.1', 'localhost']
+for _domain in _all_live_domains:
+    _default_allowed_hosts.extend([_domain, f'www.{_domain}', f'.{_domain}'])
+if not IS_PRODUCTION:
+    _default_allowed_hosts.append('*')
+
+ALLOWED_HOSTS = list(dict.fromkeys(_default_allowed_hosts + _csv_env('DJANGO_ALLOWED_HOSTS')))
+
+# Application definition
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'corsheaders',
+    'core.apps.CoreConfig',
+]
+
+MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.security.SecurityMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+ROOT_URLCONF = 'omindri.urls'
+
+TEMPLATES = [
+    {
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [REACT_DIST_DIR],
+        'APP_DIRS': True,
+        'OPTIONS': {
+            'context_processors': [
+                'django.template.context_processors.request',
+                'django.contrib.auth.context_processors.auth',
+                'django.contrib.messages.context_processors.messages',
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = 'omindri.wsgi.application'
+
+# Database — Each environment (local & live server) uses its own independent SQLite DB
+# Override with DJANGO_DB_PATH in backend/.env if needed.
+DB_PATH = Path(os.environ.get('DJANGO_DB_PATH', str(BASE_DIR / 'db.sqlite3')))
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': DB_PATH,
+    }
+}
+
+# Password validation
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
+# Internationalization
+LANGUAGE_CODE = 'en-us'
+TIME_ZONE = 'Asia/Kolkata'
+USE_I18N = True
+USE_TZ = True
+
+# Static files
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'static'
+STATICFILES_DIRS = [REACT_DIST_DIR / 'assets'] if (REACT_DIST_DIR / 'assets').exists() else []
+
+# Media files - Stored in backend/uploaded_img
+MEDIA_URL = '/uploaded_img/'
+MEDIA_ROOT = BASE_DIR / 'uploaded_img'
+
+# Origins for Local (127.0.0.1 / localhost) and Live Domain (omindri.com)
+_LOCAL_ORIGINS = [
+    'http://127.0.0.1:5173',
+    'http://localhost:5173',
+    'http://127.0.0.1:4173',
+    'http://localhost:4173',
+    'http://127.0.0.1:8000',
+    'http://localhost:8000',
+]
+
+_LIVE_ORIGINS = []
+for _domain in _all_live_domains:
+    _LIVE_ORIGINS.extend([
+        f'https://{_domain}',
+        f'https://www.{_domain}',
+        f'http://{_domain}',
+        f'http://www.{_domain}',
+    ])
+
+# CORS Settings (explicit origins so credentials/cookies work cleanly on both local & live)
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOWED_ORIGINS = list(
+    dict.fromkeys(_LIVE_ORIGINS + _LOCAL_ORIGINS + _csv_env('DJANGO_CORS_ALLOWED_ORIGINS'))
+)
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-requested-with',
+    'x-guest-id',
+]
+
+# CSRF Trusted Origins (essential for https://<domain>/admin/ and POST requests)
+CSRF_TRUSTED_ORIGINS = list(
+    dict.fromkeys(_LIVE_ORIGINS + _LOCAL_ORIGINS + _csv_env('DJANGO_CSRF_TRUSTED_ORIGINS'))
+)
+
+# Reverse Proxy & HTTPS Headers (for Nginx / Apache / Cloudflare on live server)
+USE_X_FORWARDED_HOST = True
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# Session & Cookie Settings
+SESSION_COOKIE_HTTPONLY = False
+SESSION_COOKIE_SAMESITE = 'Lax'
+SESSION_SAVE_EVERY_REQUEST = True
+SESSION_COOKIE_SECURE = IS_PRODUCTION
+CSRF_COOKIE_SECURE = IS_PRODUCTION
+
+# REST Framework settings
+REST_FRAMEWORK = {
+    'DEFAULT_RENDERER_CLASSES': [
+        'rest_framework.renderers.JSONRenderer',
+        'rest_framework.renderers.BrowsableAPIRenderer',
+    ],
+}
+
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
