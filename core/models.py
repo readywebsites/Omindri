@@ -248,6 +248,7 @@ class EmailOTP(models.Model):
 
 class CartItem(models.Model):
     user_id = models.CharField(max_length=100, db_index=True)
+    user_email = models.EmailField(max_length=255, blank=True, default='', db_index=True)
     product = models.ForeignKey(Product, on_delete=models.CASCADE)
     variant_id = models.IntegerField(default=0)
     productname = models.CharField(max_length=255)
@@ -262,11 +263,13 @@ class CartItem(models.Model):
         ordering = ['-id']
 
     def __str__(self):
-        return f"{self.productname} x {self.quantity} ({self.user_id})"
+        owner = self.user_email or self.user_id
+        return f"{self.productname} x {self.quantity} ({owner})"
 
 
 class WishlistItem(models.Model):
     user_id = models.CharField(max_length=100, db_index=True)
+    user_email = models.EmailField(max_length=255, blank=True, default='', db_index=True)
     product = models.ForeignKey(Product, on_delete=models.CASCADE)
     productname = models.CharField(max_length=255)
     saleprice = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
@@ -277,7 +280,8 @@ class WishlistItem(models.Model):
         unique_together = ('user_id', 'product')
 
     def __str__(self):
-        return f"{self.productname} ({self.user_id})"
+        owner = self.user_email or self.user_id
+        return f"{self.productname} ({owner})"
 
 
 class Order(models.Model):
@@ -318,6 +322,7 @@ class OrderItem(models.Model):
 
 class Address(models.Model):
     user_id = models.CharField(max_length=100, db_index=True)
+    user_email = models.EmailField(max_length=255, blank=True, default='', db_index=True)
     address_type = models.CharField(max_length=50, default='Home')
     flat_house_no = models.CharField(max_length=255, blank=True, default='')
     street_society = models.CharField(max_length=255, blank=True, default='')
@@ -330,6 +335,10 @@ class Address(models.Model):
 
     class Meta:
         db_table = 'addresses'
+
+    def __str__(self):
+        owner = self.user_email or self.user_id
+        return f"{self.address_type} - {self.city} ({owner})"
 
 
 class StoneAuthenticity(models.Model):

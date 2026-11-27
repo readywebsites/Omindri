@@ -791,37 +791,47 @@ def _serialize_user(user):
     }
 
 
-def _merge_guest_items_to_user(request, user_id_str):
-    """Preserve cart & wishlist items added while browsing as a guest."""
-    guest_ids = set()
-    guest_header = (request.headers.get('X-Guest-Id') or '').strip()
-    if guest_header:
-        guest_ids.add(guest_header)
-    if request.session.session_key:
-        guest_ids.add(str(request.session.session_key))
-    guest_ids.discard(user_id_str)
+def _get_logged_in_user(request):
+    """Return the logged-in UserAccount from session, or None for guests."""
+    user_id = request.session.get('user_id')
+    if not user_id:
+        return None
+    return UserAccount.objects.filter(id=user_id).first()
 
-    for gid in guest_ids:
-        for g_cart in CartItem.objects.filter(user_id=gid):
-            existing = CartItem.objects.filter(
-                user_id=user_id_str,
-                product=g_cart.product,
-                variant_text=g_cart.variant_text,
-            ).first()
-            if existing:
-                existing.quantity += g_cart.quantity
-                existing.save()
-                g_cart.delete()
-            else:
-                g_cart.user_id = user_id_str
-                g_cart.save()
 
-        for g_wish in WishlistItem.objects.filter(user_id=gid):
-            if WishlistItem.objects.filter(user_id=user_id_str, product=g_wish.product).exists():
-                g_wish.delete()
-            else:
-                g_wish.user_id = user_id_str
-                g_wish.save()
+def _build_cart_payload(items_data):
+    subtotal = Decimal('0.00')
+    total_mrp = Decimal('0.00')
+    total_items = 0
+    for item in items_data:
+        qty = max(1, int(item.get('quantity') or 1))
+        sp = Decimal(str(item.get('saleprice') or 0))
+        mrp = Decimal(str(item.get('mrp') or 0))
+        if mrp <= 0:
+            mrp = sp
+        subtotal += sp * qty
+        total_mrp += mrp * qty
+        total_items += qty
+
+    free_threshold = Decimal('999.00')
+    shipping = Decimal('70.00') if (0 < subtotal < free_threshold) else Decimal('0.00')
+    savings = max(Decimal('0.00'), total_mrp - subtotal)
+    final_total = subtotal + shipping
+
+    return {
+        'items': items_data,
+        'total_items': total_items,
+        'item_count': total_items,
+        'subtotal': float(subtotal),
+        'total_mrp': float(total_mrp),
+        'savings': float(savings),
+        'shipping': float(shipping),
+        'shipping_fee': float(shipping),
+        'free_shipping_threshold': float(free_threshold),
+        'free_shipping_eligible': subtotal >= free_threshold,
+        'total': float(final_total),
+        'grand_total': float(final_total),
+    }
 
 
 def _send_otp_email(email, otp_code):
@@ -1016,7 +1026,9 @@ def store_auth_view(request):
                     is_email_verified=True,
                 )
 
-            _merge_guest_items_to_user(request, str(user.id))
+            # Clear any temporary guest cart/wishlist from session; logged-in email loads its own DB items
+            request.session.pop('guest_cart', None)
+            request.session.pop('guest_wishlist', None)
 
             request.session['user_id'] = user.id
             request.session['user_name'] = user.name
@@ -1076,15 +1088,116 @@ def store_auth_view(request):
 
 # --------------------------------------------------------------------------
 # 7. STORE CART API VIEW
+# Logged-in users: saved in DB (CartItem) keyed by email -> syncs across devices & Admin
+# Guests (not logged in): temporary session-only cart -> NEVER saved in DB / Admin
 # --------------------------------------------------------------------------
 @csrf_exempt
 def store_cart_view(request):
     try:
-        identifier = get_identifier(request)
         data = parse_request_data(request)
         action = data.get('action') or request.GET.get('action') or 'get'
+        user = _get_logged_in_user(request)
 
-        # 1. ADD
+        # ---- LOGGED-IN USER (PERSISTED IN DB BY EMAIL) ----
+        if user and user.email:
+            email = user.email.strip().lower()
+
+            if request.method == 'POST' and action == 'add':
+                pid = int(data.get('pid') or data.get('product_id') or 0)
+                variant_id = int(data.get('variant_id') or 0)
+                qty = max(1, int(data.get('quantity') or 1))
+
+                if not pid:
+                    return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
+
+                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                if not product:
+                    return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+                variant = product.variants.filter(id=variant_id).first() if variant_id else None
+                if not variant:
+                    variant = product.variants.first()
+
+                main_img = get_product_main_image(product)
+                saleprice = variant.saleprice if variant else Decimal('0.00')
+                mrp = variant.mrp if variant and variant.mrp else saleprice
+                v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
+
+                existing = CartItem.objects.filter(
+                    user_email__iexact=email, product=product, variant_text=v_text
+                ).first()
+                if existing:
+                    existing.quantity += qty
+                    existing.saleprice = saleprice
+                    existing.mrp = mrp
+                    existing.main_images = main_img
+                    existing.save()
+                else:
+                    CartItem.objects.create(
+                        user_id=email,
+                        user_email=email,
+                        product=product,
+                        variant_id=variant.id if variant else 0,
+                        productname=product.productname,
+                        saleprice=saleprice,
+                        mrp=mrp,
+                        quantity=qty,
+                        variant_text=v_text,
+                        main_images=main_img,
+                    )
+
+            elif request.method == 'POST' and action == 'update':
+                cart_id = int(data.get('cart_id') or 0)
+                qty = int(data.get('quantity') or 0)
+                if cart_id:
+                    qs = CartItem.objects.filter(id=cart_id, user_email__iexact=email)
+                    if qty <= 0:
+                        qs.delete()
+                    else:
+                        qs.update(quantity=qty)
+
+            elif request.method == 'POST' and action == 'remove':
+                cart_id = int(data.get('cart_id') or 0)
+                if cart_id:
+                    CartItem.objects.filter(id=cart_id, user_email__iexact=email).delete()
+
+            elif request.method == 'POST' and action == 'clear':
+                CartItem.objects.filter(user_email__iexact=email).delete()
+
+            cart_items = CartItem.objects.filter(user_email__iexact=email).order_by('-id')
+            items_data = []
+            for item in cart_items:
+                item_total = item.saleprice * item.quantity
+                img = item.main_images or ''
+                items_data.append({
+                    'id': item.id,
+                    'pid': item.product_id,
+                    'product_id': item.product_id,
+                    'variant_id': item.variant_id,
+                    'productname': item.productname,
+                    'name': item.productname,
+                    'saleprice': float(item.saleprice),
+                    'price': float(item.saleprice),
+                    'mrp': float(item.mrp if item.mrp and item.mrp > 0 else item.saleprice),
+                    'quantity': item.quantity,
+                    'variant_text': item.variant_text,
+                    'main_images': img,
+                    'image': img,
+                    'image_url': f"uploaded_img/{img}" if img else '',
+                    'line_total': float(item_total),
+                    'total': float(item_total),
+                })
+
+            return JsonResponse({
+                'success': True,
+                'saved_to_account': True,
+                'user_email': email,
+                'cart': _build_cart_payload(items_data),
+            })
+
+        # ---- GUEST USER (EPHEMERAL SESSION ONLY — NOT SAVED TO DB) ----
+        guest_cart = list(request.session.get('guest_cart') or [])
+
         if request.method == 'POST' and action == 'add':
             pid = int(data.get('pid') or data.get('product_id') or 0)
             variant_id = int(data.get('variant_id') or 0)
@@ -1097,151 +1210,140 @@ def store_cart_view(request):
             if not product:
                 return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
 
-            variant = None
-            if variant_id:
-                variant = product.variants.filter(id=variant_id).first()
+            variant = product.variants.filter(id=variant_id).first() if variant_id else None
             if not variant:
                 variant = product.variants.first()
 
             main_img = get_product_main_image(product)
-            saleprice = variant.saleprice if variant else Decimal('0.00')
-            mrp = variant.mrp if variant and variant.mrp else saleprice
+            saleprice = float(variant.saleprice) if variant else 0.0
+            mrp = float(variant.mrp) if variant and variant.mrp else saleprice
             v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
 
-            existing = CartItem.objects.filter(user_id=identifier, product=product, variant_text=v_text).first()
-            if existing:
-                existing.quantity += qty
-                existing.save()
-            else:
-                CartItem.objects.create(
-                    user_id=identifier,
-                    product=product,
-                    variant_id=variant.id if variant else 0,
-                    productname=product.productname,
-                    saleprice=saleprice,
-                    mrp=mrp,
-                    quantity=qty,
-                    variant_text=v_text,
-                    main_images=main_img
-                )
+            found = False
+            for item in guest_cart:
+                if int(item.get('product_id') or 0) == product.id and item.get('variant_text') == v_text:
+                    item['quantity'] = int(item.get('quantity') or 1) + qty
+                    item['line_total'] = round(saleprice * item['quantity'], 2)
+                    item['total'] = item['line_total']
+                    found = True
+                    break
+            if not found:
+                new_id = max([int(i.get('id') or 0) for i in guest_cart], default=0) + 1
+                guest_cart.insert(0, {
+                    'id': new_id,
+                    'pid': product.id,
+                    'product_id': product.id,
+                    'variant_id': variant.id if variant else 0,
+                    'productname': product.productname,
+                    'name': product.productname,
+                    'saleprice': saleprice,
+                    'price': saleprice,
+                    'mrp': mrp,
+                    'quantity': qty,
+                    'variant_text': v_text,
+                    'main_images': main_img,
+                    'image': main_img,
+                    'image_url': f"uploaded_img/{main_img}" if main_img else '',
+                    'line_total': round(saleprice * qty, 2),
+                    'total': round(saleprice * qty, 2),
+                })
+            request.session['guest_cart'] = guest_cart
 
-        # 2. UPDATE
         elif request.method == 'POST' and action == 'update':
             cart_id = int(data.get('cart_id') or 0)
             qty = int(data.get('quantity') or 0)
             if cart_id:
                 if qty <= 0:
-                    CartItem.objects.filter(id=cart_id, user_id=identifier).delete()
+                    guest_cart = [i for i in guest_cart if int(i.get('id') or 0) != cart_id]
                 else:
-                    CartItem.objects.filter(id=cart_id, user_id=identifier).update(quantity=qty)
+                    for item in guest_cart:
+                        if int(item.get('id') or 0) == cart_id:
+                            item['quantity'] = qty
+                            item['line_total'] = round(float(item.get('saleprice') or 0) * qty, 2)
+                            item['total'] = item['line_total']
+                            break
+                request.session['guest_cart'] = guest_cart
 
-        # 3. REMOVE
         elif request.method == 'POST' and action == 'remove':
             cart_id = int(data.get('cart_id') or 0)
             if cart_id:
-                CartItem.objects.filter(id=cart_id, user_id=identifier).delete()
+                guest_cart = [i for i in guest_cart if int(i.get('id') or 0) != cart_id]
+                request.session['guest_cart'] = guest_cart
 
-        # 4. CLEAR
         elif request.method == 'POST' and action == 'clear':
-            CartItem.objects.filter(user_id=identifier).delete()
-
-        # 5. RETURN CURRENT CART STATE
-        cart_items = CartItem.objects.filter(user_id=identifier).order_by('-id')
-        items_data = []
-        subtotal = Decimal('0.00')
-        total_mrp = Decimal('0.00')
-        total_items = 0
-
-        for item in cart_items:
-            item_total = item.saleprice * item.quantity
-            item_mrp = (item.mrp if item.mrp and item.mrp > 0 else item.saleprice) * item.quantity
-            subtotal += item_total
-            total_mrp += item_mrp
-            total_items += item.quantity
-            img = item.main_images or ''
-            items_data.append({
-                'id': item.id,
-                'pid': item.product_id,
-                'product_id': item.product_id,
-                'variant_id': item.variant_id,
-                'productname': item.productname,
-                'name': item.productname,
-                'saleprice': float(item.saleprice),
-                'price': float(item.saleprice),
-                'mrp': float(item.mrp if item.mrp and item.mrp > 0 else item.saleprice),
-                'quantity': item.quantity,
-                'variant_text': item.variant_text,
-                'main_images': img,
-                'image': img,
-                'image_url': f"uploaded_img/{img}" if img else '',
-                'line_total': float(item_total),
-                'total': float(item_total),
-            })
-
-        free_threshold = Decimal('999.00')
-        shipping = Decimal('70.00') if (0 < subtotal < free_threshold) else Decimal('0.00')
-        savings = max(Decimal('0.00'), total_mrp - subtotal)
-        final_total = subtotal + shipping
+            guest_cart = []
+            request.session['guest_cart'] = []
 
         return JsonResponse({
             'success': True,
-            'cart': {
-                'items': items_data,
-                'total_items': total_items,
-                'item_count': total_items,
-                'subtotal': float(subtotal),
-                'total_mrp': float(total_mrp),
-                'savings': float(savings),
-                'shipping': float(shipping),
-                'shipping_fee': float(shipping),
-                'free_shipping_threshold': float(free_threshold),
-                'free_shipping_eligible': subtotal >= free_threshold,
-                'total': float(final_total),
-                'grand_total': float(final_total),
-            }
+            'saved_to_account': False,
+            'cart': _build_cart_payload(guest_cart),
         })
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
 
 # --------------------------------------------------------------------------
-# 8. STORE ORDERS API VIEW
+# 8. STORE ORDERS & ADDRESSES API VIEW
 # --------------------------------------------------------------------------
 @csrf_exempt
 def store_orders_view(request):
     try:
-        identifier = get_identifier(request)
         data = parse_request_data(request)
         action = data.get('action') or request.GET.get('action') or 'get_orders'
+        user = _get_logged_in_user(request)
 
         # 1. PLACE ORDER
         if action == 'place_order':
-            user_id = request.session.get('user_id') or '0'
-            name = (data.get('name') or request.session.get('user_name') or '').strip()
-            number = (data.get('number') or request.session.get('user_number') or '').strip()
-            email = (data.get('email') or request.session.get('user_email') or '').strip()
+            user_id = str(user.id) if user else '0'
+            name = (data.get('name') or (user.name if user else '')).strip()
+            number = (data.get('number') or (user.number if user and user.number else '')).strip()
+            email = (data.get('email') or (user.email if user else '')).strip().lower()
             method = (data.get('method') or 'cash on delivery').strip().lower()
             address = (data.get('address') or '').strip()
 
             if not name or not number or not address:
                 return JsonResponse({'success': False, 'error': 'Name, phone number, and delivery address are required'}, status=400)
 
-            cart_items = list(CartItem.objects.filter(user_id=identifier))
-            if not cart_items:
+            order_lines = []
+            if user and user.email:
+                db_cart = list(CartItem.objects.filter(user_email__iexact=user.email))
+                for ci in db_cart:
+                    order_lines.append({
+                        'product_id': ci.product_id,
+                        'product_name': ci.productname,
+                        'price': ci.saleprice,
+                        'quantity': ci.quantity,
+                        'variant_text': ci.variant_text,
+                        'product_image': ci.main_images,
+                    })
+            else:
+                guest_cart = list(request.session.get('guest_cart') or [])
+                for gc in guest_cart:
+                    order_lines.append({
+                        'product_id': int(gc.get('product_id') or 0),
+                        'product_name': gc.get('productname') or 'Sacred Offering',
+                        'price': Decimal(str(gc.get('saleprice') or 0)),
+                        'quantity': max(1, int(gc.get('quantity') or 1)),
+                        'variant_text': gc.get('variant_text') or '',
+                        'product_image': gc.get('main_images') or '',
+                    })
+
+            if not order_lines:
                 return JsonResponse({'success': False, 'error': 'Your cart is empty'}, status=400)
 
             subtotal = Decimal('0.00')
             prod_names = []
-            for ci in cart_items:
-                subtotal += (ci.saleprice * ci.quantity)
-                prod_names.append(f"{ci.productname} ({ci.quantity})")
+            for line in order_lines:
+                subtotal += (line['price'] * line['quantity'])
+                prod_names.append(f"{line['product_name']} ({line['quantity']})")
 
             shipping = Decimal('70.00') if (0 < subtotal < Decimal('999.00')) else Decimal('0.00')
             total_price = subtotal + shipping
             total_products_str = ', '.join(prod_names)
 
             order = Order.objects.create(
-                user_id=str(user_id),
+                user_id=user_id,
                 name=name,
                 number=number,
                 email=email,
@@ -1252,20 +1354,23 @@ def store_orders_view(request):
                 payment_status='pending'
             )
 
-            for ci in cart_items:
+            for line in order_lines:
                 OrderItem.objects.create(
                     order=order,
-                    product_id=ci.product_id,
-                    product_name=ci.productname,
-                    price=ci.saleprice,
-                    quantity=ci.quantity,
-                    variant_text=ci.variant_text,
-                    product_image=ci.main_images
+                    product_id=line['product_id'],
+                    product_name=line['product_name'],
+                    price=line['price'],
+                    quantity=line['quantity'],
+                    variant_text=line['variant_text'],
+                    product_image=line['product_image'],
                 )
 
             # Clear cart on COD
             if 'cash' in method or 'cod' in method:
-                CartItem.objects.filter(user_id=identifier).delete()
+                if user and user.email:
+                    CartItem.objects.filter(user_email__iexact=user.email).delete()
+                else:
+                    request.session['guest_cart'] = []
                 return JsonResponse({
                     'success': True,
                     'order_id': order.id,
@@ -1284,13 +1389,14 @@ def store_orders_view(request):
                 'redirect_url': f"/order-complete?order_id={order.id}"
             })
 
-        # 2. GET USER ORDERS
+        # 2. GET USER ORDERS (by user_id OR verified email)
         if action == 'get_orders':
-            user_id = request.session.get('user_id')
-            if not user_id:
+            if not user:
                 return JsonResponse({'success': False, 'error': 'Please login to view orders'}, status=401)
 
-            orders = Order.objects.filter(user_id=str(user_id)).prefetch_related('items').order_by('-id')
+            orders = Order.objects.filter(
+                Q(user_id=str(user.id)) | Q(email__iexact=user.email)
+            ).prefetch_related('items').order_by('-id')
             orders_data = []
             for o in orders:
                 items = [{
@@ -1321,7 +1427,73 @@ def store_orders_view(request):
 
             return JsonResponse({'success': True, 'orders': orders_data})
 
-        # 3. TRACK ORDER
+        # 3. GET SAVED ADDRESSES (for logged-in email)
+        if action == 'get_addresses':
+            if not user:
+                return JsonResponse({'success': True, 'addresses': []})
+            addrs = Address.objects.filter(
+                Q(user_email__iexact=user.email) | Q(user_id=str(user.id))
+            ).order_by('-id')
+            return JsonResponse({
+                'success': True,
+                'addresses': [{
+                    'id': a.id,
+                    'address_type': a.address_type,
+                    'flat_house_no': a.flat_house_no,
+                    'street_society': a.street_society,
+                    'locality': a.locality,
+                    'city': a.city,
+                    'state': a.state,
+                    'pincode': a.pincode,
+                    'landmark': a.landmark,
+                    'is_default': a.is_default,
+                } for a in addrs],
+            })
+
+        # 4. ADD SAVED ADDRESS
+        if action == 'add_address' and request.method == 'POST':
+            if not user:
+                return JsonResponse({'success': False, 'error': 'Please sign in to save addresses.'}, status=401)
+            addr = Address.objects.create(
+                user_id=user.email.lower(),
+                user_email=user.email.lower(),
+                address_type=(data.get('address_type') or 'Home').strip(),
+                flat_house_no=(data.get('flat_house_no') or '').strip(),
+                street_society=(data.get('street_society') or '').strip(),
+                locality=(data.get('locality') or '').strip(),
+                city=(data.get('city') or '').strip(),
+                state=(data.get('state') or '').strip(),
+                pincode=(data.get('pincode') or '').strip(),
+                landmark=(data.get('landmark') or '').strip(),
+            )
+            return JsonResponse({
+                'success': True,
+                'address': {
+                    'id': addr.id,
+                    'address_type': addr.address_type,
+                    'flat_house_no': addr.flat_house_no,
+                    'street_society': addr.street_society,
+                    'locality': addr.locality,
+                    'city': addr.city,
+                    'state': addr.state,
+                    'pincode': addr.pincode,
+                    'landmark': addr.landmark,
+                },
+            }, status=201)
+
+        # 5. DELETE SAVED ADDRESS
+        if action == 'delete_address' and request.method == 'POST':
+            if not user:
+                return JsonResponse({'success': False, 'error': 'Please sign in first.'}, status=401)
+            addr_id = int(data.get('address_id') or 0)
+            if addr_id:
+                Address.objects.filter(
+                    Q(user_email__iexact=user.email) | Q(user_id=str(user.id)),
+                    id=addr_id,
+                ).delete()
+            return JsonResponse({'success': True})
+
+        # 6. TRACK ORDER
         if action == 'track_order':
             track_id = (data.get('order_id') or request.GET.get('order_id') or '').strip()
             phone = (data.get('phone') or request.GET.get('phone') or '').strip()
@@ -1329,7 +1501,6 @@ def store_orders_view(request):
             if not track_id:
                 return JsonResponse({'success': False, 'error': 'Order ID is required'}, status=400)
 
-            # Extract numeric id
             numeric_id = ''.join(filter(str.isdigit, track_id)) or track_id
             order_filter = Q(id=numeric_id) if numeric_id.isdigit() else Q(id=0)
             if phone:
@@ -1367,74 +1538,116 @@ def store_orders_view(request):
 
 # --------------------------------------------------------------------------
 # 9. STORE WISHLIST API VIEW
+# Logged-in users: saved in DB (WishlistItem) keyed by email -> syncs across devices & Admin
+# Guests (not logged in): temporary session-only wishlist -> NEVER saved in DB / Admin
 # --------------------------------------------------------------------------
 @csrf_exempt
 def store_wishlist_view(request):
     try:
-        identifier = get_identifier(request)
         data = parse_request_data(request)
         action = data.get('action') or request.GET.get('action') or 'get'
-
         pid = int(data.get('pid') or 0)
+        user = _get_logged_in_user(request)
 
-        if request.method == 'POST':
-            if action == 'add' and pid > 0:
-                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
-                if product:
-                    main_img = get_product_main_image(product)
-                    variant = product.variants.first()
-                    saleprice = variant.saleprice if variant else Decimal('0.00')
+        # ---- LOGGED-IN USER (PERSISTED IN DB BY EMAIL) ----
+        if user and user.email:
+            email = user.email.strip().lower()
 
-                    WishlistItem.objects.get_or_create(
-                        user_id=identifier,
-                        product=product,
-                        defaults={
-                            'productname': product.productname,
-                            'saleprice': saleprice,
-                            'main_image': main_img
-                        }
-                    )
-            elif action == 'remove' and pid > 0:
-                WishlistItem.objects.filter(user_id=identifier, product_id=pid).delete()
-            elif action == 'toggle' and pid > 0:
-                existing = WishlistItem.objects.filter(user_id=identifier, product_id=pid).first()
-                if existing:
-                    existing.delete()
-                else:
+            if request.method == 'POST' and pid > 0:
+                if action == 'add':
                     product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
                     if product:
                         main_img = get_product_main_image(product)
                         variant = product.variants.first()
                         saleprice = variant.saleprice if variant else Decimal('0.00')
-
-                        WishlistItem.objects.create(
-                            user_id=identifier,
+                        WishlistItem.objects.update_or_create(
+                            user_id=email,
                             product=product,
-                            productname=product.productname,
-                            saleprice=saleprice,
-                            main_image=main_img
+                            defaults={
+                                'user_email': email,
+                                'productname': product.productname,
+                                'saleprice': saleprice,
+                                'main_image': main_img,
+                            },
                         )
+                elif action == 'remove':
+                    WishlistItem.objects.filter(user_email__iexact=email, product_id=pid).delete()
+                elif action == 'toggle':
+                    existing = WishlistItem.objects.filter(user_email__iexact=email, product_id=pid).first()
+                    if existing:
+                        existing.delete()
+                    else:
+                        product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                        if product:
+                            main_img = get_product_main_image(product)
+                            variant = product.variants.first()
+                            saleprice = variant.saleprice if variant else Decimal('0.00')
+                            WishlistItem.objects.create(
+                                user_id=email,
+                                user_email=email,
+                                product=product,
+                                productname=product.productname,
+                                saleprice=saleprice,
+                                main_image=main_img,
+                            )
 
-        # Return wishlist items
-        items = WishlistItem.objects.filter(user_id=identifier).select_related('product')
-        wishlist_data = []
-        for w in items:
-            img = w.main_image or ''
-            wishlist_data.append({
-                'id': w.id,
-                'pid': w.product_id,
-                'product_id': w.product_id,
-                'productname': w.productname,
-                'saleprice': float(w.saleprice),
-                'main_image': img,
-                'image': img,
-                'image_url': f"uploaded_img/{img}" if img else '',
+            items = WishlistItem.objects.filter(user_email__iexact=email).select_related('product').order_by('-id')
+            wishlist_data = []
+            for w in items:
+                img = w.main_image or ''
+                wishlist_data.append({
+                    'id': w.id,
+                    'pid': w.product_id,
+                    'product_id': w.product_id,
+                    'productname': w.productname,
+                    'saleprice': float(w.saleprice),
+                    'main_image': img,
+                    'image': img,
+                    'image_url': f"uploaded_img/{img}" if img else '',
+                })
+
+            return JsonResponse({
+                'success': True,
+                'saved_to_account': True,
+                'user_email': email,
+                'wishlist': wishlist_data,
+                'count': len(wishlist_data),
             })
+
+        # ---- GUEST USER (EPHEMERAL SESSION ONLY — NOT SAVED TO DB) ----
+        guest_wishlist = list(request.session.get('guest_wishlist') or [])
+
+        if request.method == 'POST' and pid > 0:
+            exists_idx = next(
+                (idx for idx, it in enumerate(guest_wishlist) if int(it.get('pid') or it.get('product_id') or 0) == pid),
+                None,
+            )
+            if action == 'remove' or (action == 'toggle' and exists_idx is not None):
+                if exists_idx is not None:
+                    guest_wishlist.pop(exists_idx)
+            elif action in ('add', 'toggle') and exists_idx is None:
+                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                if product:
+                    main_img = get_product_main_image(product)
+                    variant = product.variants.first()
+                    saleprice = float(variant.saleprice) if variant else 0.0
+                    guest_wishlist.insert(0, {
+                        'id': pid,
+                        'pid': product.id,
+                        'product_id': product.id,
+                        'productname': product.productname,
+                        'saleprice': saleprice,
+                        'main_image': main_img,
+                        'image': main_img,
+                        'image_url': f"uploaded_img/{main_img}" if main_img else '',
+                    })
+            request.session['guest_wishlist'] = guest_wishlist
 
         return JsonResponse({
             'success': True,
-            'wishlist': wishlist_data,
-            'count': len(wishlist_data)
+            'saved_to_account': False,
+            'wishlist': guest_wishlist,
+            'count': len(guest_wishlist),
         })
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)

@@ -9,8 +9,10 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from .models import (
+    Address,
     Banner,
     Blog,
+    CartItem,
     Category,
     EmailOTP,
     Product,
@@ -20,6 +22,7 @@ from .models import (
     StoneAuthenticity,
     SubCategory,
     UserAccount,
+    WishlistItem,
 )
 
 
@@ -154,13 +157,24 @@ class ProductAdminImageUploadTests(TestCase):
         self.assertTrue(list_json['success'])
         self.assertEqual(list_json['products'][0]['main_image'], 'legacy_main.webp')
 
-        # Cart & Wishlist APIs
+        # Cart & Wishlist APIs (logged-in user persists by email; guest stays session-only)
+        user = UserAccount.objects.create(
+            name='Test Seeker',
+            email='seeker@omindri.com',
+            is_email_verified=True,
+        )
+        session = self.client.session
+        session['user_id'] = user.id
+        session['user_email'] = user.email
+        session.save()
+
         cart_resp = self.client.post(
             '/api/store_cart.php',
             {'action': 'add', 'pid': self.product.pk, 'quantity': 1},
             content_type='application/json',
         )
         self.assertEqual(cart_resp.status_code, 200)
+        self.assertTrue(cart_resp.json()['saved_to_account'])
         self.assertEqual(cart_resp.json()['cart']['items'][0]['main_images'], 'legacy_main.webp')
 
         wish_resp = self.client.post(
@@ -169,6 +183,7 @@ class ProductAdminImageUploadTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(wish_resp.status_code, 200)
+        self.assertTrue(wish_resp.json()['saved_to_account'])
         self.assertEqual(wish_resp.json()['wishlist'][0]['main_image'], 'legacy_main.webp')
 
     def test_rich_text_editor_renders_and_preserves_html_descriptions(self):
@@ -370,6 +385,60 @@ class EmailOTPLoginTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(reuse_resp.status_code, 400)
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_guest_cart_wishlist_not_saved_in_db_and_logged_in_syncs_across_devices(self):
+        prod = Product.objects.create(productname='Synced Pyrite Bracelet', status='active')
+        ProductVariant.objects.create(product=prod, weight_unit='8mm', mrp='1200.00', saleprice='799.00', quantity=5)
+
+        # 1. Guest (not logged in) can add to cart & wishlist, but ZERO rows saved in DB
+        guest_cart_resp = self.client.post(
+            '/api/store_cart.php',
+            {'action': 'add', 'pid': prod.pk, 'quantity': 2},
+            content_type='application/json',
+        )
+        self.assertEqual(guest_cart_resp.status_code, 200)
+        self.assertFalse(guest_cart_resp.json()['saved_to_account'])
+        self.assertEqual(guest_cart_resp.json()['cart']['total_items'], 2)
+        self.assertEqual(CartItem.objects.count(), 0)
+
+        guest_wish_resp = self.client.post(
+            '/api/store_wishlist.php',
+            {'action': 'add', 'pid': prod.pk},
+            content_type='application/json',
+        )
+        self.assertEqual(guest_wish_resp.status_code, 200)
+        self.assertFalse(guest_wish_resp.json()['saved_to_account'])
+        self.assertEqual(guest_wish_resp.json()['count'], 1)
+        self.assertEqual(WishlistItem.objects.count(), 0)
+
+        # 2. Logged-in user on Device A adds to cart & wishlist -> saved in DB by email
+        user = UserAccount.objects.create(name='Ananya', email='ananya@example.com', is_email_verified=True)
+        device_a = self.client_class()
+        sess_a = device_a.session
+        sess_a['user_id'] = user.id
+        sess_a['user_email'] = user.email
+        sess_a.save()
+
+        device_a.post('/api/store_cart.php', {'action': 'add', 'pid': prod.pk, 'quantity': 3}, content_type='application/json')
+        device_a.post('/api/store_wishlist.php', {'action': 'add', 'pid': prod.pk}, content_type='application/json')
+
+        self.assertEqual(CartItem.objects.filter(user_email='ananya@example.com').count(), 1)
+        self.assertEqual(WishlistItem.objects.filter(user_email='ananya@example.com').count(), 1)
+
+        # 3. Same email logs in on Device B (brand-new session) -> gets exact saved cart & wishlist
+        device_b = self.client_class()
+        sess_b = device_b.session
+        sess_b['user_id'] = user.id
+        sess_b['user_email'] = user.email
+        sess_b.save()
+
+        b_cart = device_b.get('/api/store_cart.php').json()
+        b_wish = device_b.get('/api/store_wishlist.php').json()
+        self.assertEqual(b_cart['cart']['total_items'], 3)
+        self.assertEqual(b_cart['cart']['items'][0]['productname'], 'Synced Pyrite Bracelet')
+        self.assertEqual(b_wish['count'], 1)
+        self.assertEqual(b_wish['wishlist'][0]['productname'], 'Synced Pyrite Bracelet')
 
 
 class SyncLocalDataSnapshotTests(TestCase):

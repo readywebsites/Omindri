@@ -686,9 +686,57 @@ class OrderAdmin(admin.ModelAdmin):
 
 @admin.register(UserAccount)
 class UserAccountAdmin(admin.ModelAdmin):
-    list_display = ['id', 'name', 'email', 'is_email_verified', 'number', 'created_at']
+    list_display = [
+        'id', 'name', 'email', 'is_email_verified', 'number',
+        'cart_items_count', 'wishlist_items_count', 'orders_count', 'created_at',
+    ]
     list_filter = ['is_email_verified', 'created_at']
     search_fields = ['name', 'email', 'number']
+    readonly_fields = ['saved_cart_items_view', 'saved_wishlist_items_view', 'created_at']
+
+    @admin.display(description='Cart Items')
+    def cart_items_count(self, obj):
+        return CartItem.objects.filter(user_email__iexact=obj.email).count()
+
+    @admin.display(description='Wishlist Items')
+    def wishlist_items_count(self, obj):
+        return WishlistItem.objects.filter(user_email__iexact=obj.email).count()
+
+    @admin.display(description='Orders')
+    def orders_count(self, obj):
+        return Order.objects.filter(models.Q(user_id=str(obj.id)) | models.Q(email__iexact=obj.email)).count()
+
+    @admin.display(description='Saved Cart (Synced by Email)')
+    def saved_cart_items_view(self, obj):
+        if not obj or not obj.email:
+            return "-"
+        items = list(CartItem.objects.filter(user_email__iexact=obj.email))
+        if not items:
+            return "No saved cart items."
+        rows = [
+            format_html(
+                '<li style="margin-bottom:4px;"><strong>{}</strong> ({}) × {} — ₹{}</li>',
+                it.productname, it.variant_text or 'Standard', it.quantity, it.saleprice,
+            )
+            for it in items
+        ]
+        return format_html('<ul style="margin:0;padding-left:18px;">{}</ul>', mark_safe("".join(rows)))
+
+    @admin.display(description='Saved Wishlist (Synced by Email)')
+    def saved_wishlist_items_view(self, obj):
+        if not obj or not obj.email:
+            return "-"
+        items = list(WishlistItem.objects.filter(user_email__iexact=obj.email))
+        if not items:
+            return "No saved wishlist items."
+        rows = [
+            format_html(
+                '<li style="margin-bottom:4px;"><strong>{}</strong> — ₹{}</li>',
+                it.productname, it.saleprice,
+            )
+            for it in items
+        ]
+        return format_html('<ul style="margin:0;padding-left:18px;">{}</ul>', mark_safe("".join(rows)))
 
 
 @admin.register(StoneAuthenticity)
@@ -738,6 +786,40 @@ class BlogAdmin(admin.ModelAdmin):
         )
 
 
-admin.site.register(CartItem)
-admin.site.register(WishlistItem)
-admin.site.register(Address)
+@admin.register(CartItem)
+class CartItemAdmin(admin.ModelAdmin):
+    list_display = ['id', 'user_email', 'item_thumbnail', 'productname', 'variant_text', 'quantity', 'saleprice']
+    list_filter = ['user_email']
+    search_fields = ['user_email', 'user_id', 'productname']
+
+    @admin.display(description='Image')
+    def item_thumbnail(self, obj):
+        if obj.main_images:
+            return format_html(
+                '<img src="/uploaded_img/{}" style="width: 40px; height: 40px; object-fit: cover; border-radius: 6px; border: 1px solid #ddd;" />',
+                obj.main_images,
+            )
+        return "-"
+
+
+@admin.register(WishlistItem)
+class WishlistItemAdmin(admin.ModelAdmin):
+    list_display = ['id', 'user_email', 'item_thumbnail', 'productname', 'saleprice']
+    list_filter = ['user_email']
+    search_fields = ['user_email', 'user_id', 'productname']
+
+    @admin.display(description='Image')
+    def item_thumbnail(self, obj):
+        if obj.main_image:
+            return format_html(
+                '<img src="/uploaded_img/{}" style="width: 40px; height: 40px; object-fit: cover; border-radius: 6px; border: 1px solid #ddd;" />',
+                obj.main_image,
+            )
+        return "-"
+
+
+@admin.register(Address)
+class AddressAdmin(admin.ModelAdmin):
+    list_display = ['id', 'user_email', 'address_type', 'city', 'state', 'pincode']
+    list_filter = ['address_type', 'state']
+    search_fields = ['user_email', 'city', 'state', 'pincode']
