@@ -1,11 +1,26 @@
+import re
 import shutil
 import tempfile
 from django.contrib.auth.models import User
+from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from .models import Category, Product, ProductColor, ProductVariant, SubCategory
+from .models import (
+    Banner,
+    Blog,
+    Category,
+    EmailOTP,
+    Product,
+    ProductColor,
+    ProductRating,
+    ProductVariant,
+    StoneAuthenticity,
+    SubCategory,
+    UserAccount,
+)
 
 
 class ProductAdminImageUploadTests(TestCase):
@@ -266,3 +281,117 @@ class ProductAdminImageUploadTests(TestCase):
         sub_select_change = change_html.split('id="omindri-subcategory-select"', 1)[1].split('</select>', 1)[0]
         self.assertIn(f'<option value="{sub_a.id}" selected="selected">Nepali Rudraksha</option>', sub_select_change)
         self.assertNotIn('Jaap Mala', sub_select_change)
+
+
+class EmailOTPLoginTests(TestCase):
+    @override_settings(
+        EMAIL_BACKEND='django.core.mail.backends.smtp.EmailBackend',
+        EMAIL_HOST_USER='',
+        EMAIL_HOST_PASSWORD='',
+    )
+    def test_send_otp_fails_clearly_when_smtp_credentials_missing(self):
+        resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'send_otp', 'email': 'seeker@example.com'},
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.json()['success'])
+        self.assertIn('.env', resp.json()['error'])
+
+    @override_settings(
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='Omindri <test@gmail.com>',
+    )
+    def test_email_otp_full_login_flow_and_cooldown_and_invalid_code(self):
+        email = 'devotee@example.com'
+
+        # 1. Send OTP
+        send_resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'send_otp', 'email': email},
+            content_type='application/json',
+        )
+        self.assertEqual(send_resp.status_code, 200)
+        send_data = send_resp.json()
+        self.assertTrue(send_data['success'])
+        self.assertFalse(send_data['is_existing_user'])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [email])
+
+        # Extract 6-digit OTP from sent email
+        match = re.search(r'\b(\d{6})\b', mail.outbox[0].body)
+        self.assertIsNotNone(match)
+        otp_code = match.group(1)
+
+        # 2. Immediate resend blocked by 30s cooldown
+        resend_resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'send_otp', 'email': email},
+            content_type='application/json',
+        )
+        self.assertEqual(resend_resp.status_code, 429)
+
+        # 3. Wrong OTP rejected
+        wrong_code = '000000' if otp_code != '000000' else '999999'
+        bad_resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'verify_otp', 'email': email, 'otp': wrong_code, 'name': 'Aarav'},
+            content_type='application/json',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+        self.assertEqual(EmailOTP.objects.get(email=email).attempts, 1)
+
+        # 4. Correct OTP logs in & creates verified UserAccount
+        ok_resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'verify_otp', 'email': email, 'otp': otp_code, 'name': 'Aarav Sharma'},
+            content_type='application/json',
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+        ok_data = ok_resp.json()
+        self.assertTrue(ok_data['success'])
+        self.assertTrue(ok_data['authenticated'])
+        self.assertEqual(ok_data['user']['email'], email)
+        self.assertEqual(ok_data['user']['name'], 'Aarav Sharma')
+        self.assertTrue(ok_data['user']['is_email_verified'])
+        self.assertTrue(UserAccount.objects.filter(email=email, is_email_verified=True).exists())
+
+        # 5. Session check returns authenticated user
+        check_resp = self.client.get('/api/store_auth.php?action=check')
+        self.assertEqual(check_resp.status_code, 200)
+        self.assertTrue(check_resp.json()['authenticated'])
+        self.assertEqual(check_resp.json()['user']['email'], email)
+
+        # 6. Reusing same OTP fails
+        reuse_resp = self.client.post(
+            '/api/store_auth.php',
+            {'action': 'verify_otp', 'email': email, 'otp': otp_code},
+            content_type='application/json',
+        )
+        self.assertEqual(reuse_resp.status_code, 400)
+
+
+class SyncLocalDataSnapshotTests(TestCase):
+    def test_import_snapshot_populates_all_catalog_data_and_resets_sequences(self):
+        call_command('sync_local_data', '--import', '--replace')
+
+        self.assertEqual(Category.objects.count(), 9)
+        self.assertEqual(SubCategory.objects.count(), 30)
+        self.assertEqual(Banner.objects.count(), 4)
+        self.assertEqual(Product.objects.count(), 135)
+        self.assertEqual(ProductColor.objects.count(), 154)
+        self.assertEqual(ProductVariant.objects.count(), 241)
+        self.assertEqual(ProductRating.objects.count(), 407)
+        self.assertEqual(StoneAuthenticity.objects.count(), 5)
+        self.assertEqual(Blog.objects.count(), 3)
+
+        # Verify rich HTML description & M2M relationships survived intact
+        p128 = Product.objects.get(pk=128)
+        self.assertIn('<h2>The Natural Beauty of Genuine Tiger Eye</h2>', p128.productlongdescription)
+        self.assertTrue(p128.categories.exists())
+        self.assertTrue(p128.colors.exists())
+
+        # Verify creating a brand-new product afterwards gets a fresh PK > max existing PK
+        new_prod = Product.objects.create(productname='Fresh Server Product', status='active')
+        self.assertGreater(new_prod.pk, 128)
