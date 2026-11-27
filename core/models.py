@@ -119,7 +119,14 @@ class Product(models.Model):
     metatitle = models.CharField(max_length=255, blank=True, default='')
     metakeyword = models.TextField(blank=True, default='')
     metadescription = models.TextField(blank=True, default='')
-    certificate_image = models.CharField(max_length=255, blank=True, default='')
+    certificate_image = models.FileField(
+        upload_to='certificates/',
+        max_length=255,
+        blank=True,
+        default='',
+        verbose_name='Certificate Image',
+        help_text='Upload lab authenticity certificate image (optional).',
+    )
     status = models.CharField(max_length=50, default='active')
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -133,15 +140,35 @@ class Product(models.Model):
 
 class ProductColor(models.Model):
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='colors')
-    color_name = models.CharField(max_length=100, blank=True, default='')
-    main_image = models.CharField(max_length=255)
-    gallery1 = models.CharField(max_length=255, blank=True, default='')
-    gallery2 = models.CharField(max_length=255, blank=True, default='')
-    gallery3 = models.CharField(max_length=255, blank=True, default='')
-    gallery4 = models.CharField(max_length=255, blank=True, default='')
-    gallery5 = models.CharField(max_length=255, blank=True, default='')
-    gallery6 = models.CharField(max_length=255, blank=True, default='')
-    video = models.CharField(max_length=255, blank=True, default='')
+    color_name = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        verbose_name='Color / Style Name',
+        help_text='Optional label (e.g. Default, Magnet Lock, Elastic, Gold).',
+    )
+    main_image = models.FileField(
+        upload_to='products/',
+        max_length=255,
+        blank=True,
+        default='',
+        verbose_name='Main Product Image',
+        help_text='Primary photo shown on product cards and first in the product gallery.',
+    )
+    gallery1 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 1')
+    gallery2 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 2')
+    gallery3 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 3')
+    gallery4 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 4')
+    gallery5 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 5')
+    gallery6 = models.FileField(upload_to='products/', max_length=255, blank=True, default='', verbose_name='Gallery Image 6')
+    video = models.FileField(
+        upload_to='products/videos/',
+        max_length=255,
+        blank=True,
+        default='',
+        verbose_name='Product Video',
+        help_text='Optional product video file.',
+    )
 
     class Meta:
         db_table = 'product_colors'
@@ -187,9 +214,10 @@ class ProductRating(models.Model):
 
 class UserAccount(models.Model):
     name = models.CharField(max_length=255)
-    number = models.CharField(max_length=50, unique=True, db_index=True)
-    email = models.CharField(max_length=255, blank=True, default='')
-    password = models.CharField(max_length=255)
+    number = models.CharField(max_length=50, blank=True, null=True, default=None, db_index=True)
+    email = models.EmailField(max_length=255, unique=True, db_index=True)
+    password = models.CharField(max_length=255, blank=True, default='')
+    is_email_verified = models.BooleanField(default=False)
     accountnumber = models.CharField(max_length=100, blank=True, default='')
     ifsccode = models.CharField(max_length=100, blank=True, default='')
     bankname = models.CharField(max_length=100, blank=True, default='')
@@ -199,7 +227,23 @@ class UserAccount(models.Model):
         db_table = 'user_accounts'
 
     def __str__(self):
-        return f"{self.name} ({self.number})"
+        return f"{self.name} ({self.email})"
+
+
+class EmailOTP(models.Model):
+    email = models.EmailField(max_length=255, db_index=True)
+    otp_hash = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    is_used = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'email_otps'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"OTP for {self.email} ({'used' if self.is_used else 'active'})"
 
 
 class CartItem(models.Model):

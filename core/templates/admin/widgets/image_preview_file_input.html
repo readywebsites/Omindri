@@ -1,0 +1,52 @@
+<div class="omindri-img-widget" data-is-video="{% if widget.is_video %}1{% else %}0{% endif %}">
+  <div class="omindri-img-preview-box">
+    {% if widget.is_video %}
+      {% if widget.is_initial %}
+        <a href="{{ widget.value.url }}" target="_blank" rel="noopener" class="omindri-video-link" title="Open video">
+          <span class="omindri-video-badge">VIDEO</span>
+        </a>
+      {% else %}
+        <span class="omindri-img-placeholder">No video</span>
+      {% endif %}
+    {% else %}
+      {% if widget.is_initial %}
+        <a href="{{ widget.value.url }}" target="_blank" rel="noopener" class="omindri-img-link" title="Click to open full image">
+          <img class="omindri-img-thumb" src="{{ widget.value.url }}" alt="Product image preview" />
+        </a>
+      {% else %}
+        <img class="omindri-img-thumb" src="" alt="Product image preview" style="display: none;" />
+        <span class="omindri-img-placeholder">No image</span>
+      {% endif %}
+    {% endif %}
+  </div>
+
+  <div class="omindri-img-controls">
+    {% if widget.is_initial %}
+      <div class="omindri-img-current">
+        <a href="{{ widget.value.url }}" target="_blank" rel="noopener" title="{{ widget.value.name }}">
+          {{ widget.display_filename }}
+        </a>
+        {% if not widget.required %}
+          <label class="omindri-img-clear-label" for="{{ widget.checkbox_id }}">
+            <input type="checkbox"
+                   name="{{ widget.checkbox_name }}"
+                   id="{{ widget.checkbox_id }}"
+                   class="omindri-img-clear-cb"
+                   onchange="omindriToggleClearImage(this)" />
+            <span>Remove</span>
+          </label>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    <div class="omindri-img-input-row">
+      <input type="{{ widget.type }}"
+             name="{{ widget.name }}"
+             class="omindri-img-file-input"
+             onchange="omindriPreviewImage(this)"
+             {% for name, value in widget.attrs.items %}{% if value is not False %} {{ name }}{% if value is not True %}="{{ value }}"{% endif %}{% endif %}{% endfor %} />
+    </div>
+
+    <div class="omindri-img-status" style="display: none;"></div>
+  </div>
+</div>

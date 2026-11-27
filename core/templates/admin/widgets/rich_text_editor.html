@@ -1,0 +1,9 @@
+<div class="omindri-tinymce-field" data-min-height="{{ widget.min_height }}">
+  <textarea name="{{ widget.name }}"
+            class="omindri-tinymce-textarea"
+            data-omindri-tinymce="1"
+            data-height="{{ widget.min_height }}"
+            placeholder="{{ widget.placeholder }}"
+            style="width: 100%; min-height: {{ widget.min_height }}px; box-sizing: border-box;"
+            {% for name, value in widget.attrs.items %}{% if value is not False %} {{ name }}{% if value is not True %}="{{ value }}"{% endif %}{% endif %}{% endfor %}>{% if widget.value != None %}{{ widget.value }}{% endif %}</textarea>
+</div>

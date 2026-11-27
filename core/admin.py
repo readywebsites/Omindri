@@ -9,7 +9,14 @@ from .models import (
     ProductRating, UserAccount, CartItem, WishlistItem, Order, OrderItem,
     Address, StoneAuthenticity, ContactMessage, Blog
 )
-from .admin_widgets import SimpleCategorySubcategoryWidget
+from .admin_widgets import (
+    SimpleCategorySubcategoryWidget,
+    ImagePreviewClearableFileInput,
+    VideoPreviewClearableFileInput,
+    IMAGE_WIDGET_ASSETS_HTML,
+    RichTextEditorWidget,
+    RICH_TEXT_EDITOR_ASSETS_HTML,
+)
 
 # ==============================================================================
 # DROPDOWN LIST FILTERS (For Product List Page)
@@ -142,10 +149,10 @@ class ProductAdminForm(forms.ModelForm):
         widget=forms.Select(attrs={'style': 'width: 250px; padding: 6px; border-radius: 4px;'})
     )
     category_selector = forms.CharField(
-        label="Categories & Subcategories",
+        label="Category & Subcategory",
         required=False,
         widget=SimpleCategorySubcategoryWidget,
-        help_text="Select one or multiple categories and subcategories for this product."
+        help_text="Select one category first; its subcategories will then appear in the second box."
     )
     buy_purposes = forms.MultipleChoiceField(
         label="Spiritual / Buy Purpose(s)",
@@ -160,10 +167,17 @@ class ProductAdminForm(forms.ModelForm):
         fields = '__all__'
         widgets = {
             'productname': forms.TextInput(attrs={'style': 'width: 100%; font-size: 15px; font-weight: 600; padding: 8px;'}),
-            'productshortdescription': forms.Textarea(attrs={'rows': 3, 'style': 'width: 100%; box-sizing: border-box;'}),
-            'productlongdescription': forms.Textarea(attrs={'rows': 7, 'style': 'width: 100%; box-sizing: border-box;'}),
+            'productshortdescription': RichTextEditorWidget(
+                min_height=260,
+                placeholder='Write a concise short product summary...',
+            ),
+            'productlongdescription': RichTextEditorWidget(
+                min_height=440,
+                placeholder='Write detailed product description with headings, bold text, tables, and bullet points...',
+            ),
             'metakeyword': forms.Textarea(attrs={'rows': 2, 'style': 'width: 100%; box-sizing: border-box;'}),
             'metadescription': forms.Textarea(attrs={'rows': 2, 'style': 'width: 100%; box-sizing: border-box;'}),
+            'certificate_image': ImagePreviewClearableFileInput(),
         }
 
     def __init__(self, *args, **kwargs):
@@ -200,40 +214,28 @@ class ProductAdminForm(forms.ModelForm):
         matrix_cat_ids = _get_list(self.data, 'matrix_categories')
         matrix_subcat_ids = _get_list(self.data, 'matrix_subcategories')
 
-        selected_cats = []
-        selected_subcats = []
-        cat_ids_set = set()
+        selected_cat = None
+        for cid_str in matrix_cat_ids:
+            if str(cid_str).isdigit():
+                try:
+                    selected_cat = Category.objects.get(id=int(cid_str))
+                    break
+                except Category.DoesNotExist:
+                    pass
 
-        if matrix_cat_ids:
-            for cid_str in matrix_cat_ids:
-                if str(cid_str).isdigit():
-                    cid = int(cid_str)
-                    if cid not in cat_ids_set:
-                        try:
-                            c = Category.objects.get(id=cid)
-                            selected_cats.append(c)
-                            cat_ids_set.add(cid)
-                        except Category.DoesNotExist:
-                            pass
-
-        subcat_ids_set = set()
-        if matrix_subcat_ids:
+        selected_subcat = None
+        if selected_cat is not None:
             for sid_str in matrix_subcat_ids:
                 if str(sid_str).isdigit():
-                    sid = int(sid_str)
-                    if sid not in subcat_ids_set:
-                        try:
-                            s = SubCategory.objects.get(id=sid)
-                            selected_subcats.append(s)
-                            subcat_ids_set.add(sid)
-                            if s.category_id not in cat_ids_set:
-                                selected_cats.append(s.category)
-                                cat_ids_set.add(s.category_id)
-                        except SubCategory.DoesNotExist:
-                            pass
+                    try:
+                        sub = SubCategory.objects.get(id=int(sid_str), category=selected_cat)
+                        selected_subcat = sub
+                        break
+                    except SubCategory.DoesNotExist:
+                        pass
 
-        cleaned_data['selected_cats'] = selected_cats
-        cleaned_data['selected_subcats'] = selected_subcats
+        cleaned_data['selected_cats'] = [selected_cat] if selected_cat else []
+        cleaned_data['selected_subcats'] = [selected_subcat] if selected_subcat else []
 
         purposes = cleaned_data.get('buy_purposes', [])
         if purposes:
@@ -281,12 +283,50 @@ class ProductVariantInline(admin.TabularInline):
     verbose_name_plural = "💰 Pricing & Stock Variants"
 
 
-class ProductColorInline(admin.TabularInline):
+class ProductColorInlineForm(forms.ModelForm):
+    class Meta:
+        model = ProductColor
+        fields = [
+            'color_name', 'main_image',
+            'gallery1', 'gallery2', 'gallery3',
+            'gallery4', 'gallery5', 'gallery6',
+            'video',
+        ]
+        widgets = {
+            'color_name': forms.TextInput(attrs={
+                'placeholder': 'e.g. Default, Magnet Lock, Elastic (optional)',
+                'style': 'width: 320px; padding: 6px 8px;',
+            }),
+            'main_image': ImagePreviewClearableFileInput(),
+            'gallery1': ImagePreviewClearableFileInput(),
+            'gallery2': ImagePreviewClearableFileInput(),
+            'gallery3': ImagePreviewClearableFileInput(),
+            'gallery4': ImagePreviewClearableFileInput(),
+            'gallery5': ImagePreviewClearableFileInput(),
+            'gallery6': ImagePreviewClearableFileInput(),
+            'video': VideoPreviewClearableFileInput(),
+        }
+
+
+class ProductColorInline(admin.StackedInline):
     model = ProductColor
+    form = ProductColorInlineForm
     extra = 1
-    fields = ['color_name', 'main_image', 'gallery1', 'gallery2', 'gallery3', 'video']
-    verbose_name = "Photo & Color Set"
-    verbose_name_plural = "🖼️ Product Photos & Gallery (Enter image filename e.g. product_image.jpg)"
+    fields = [
+        'color_name',
+        'main_image',
+        ('gallery1', 'gallery2'),
+        ('gallery3', 'gallery4'),
+        ('gallery5', 'gallery6'),
+        'video',
+    ]
+    verbose_name = "Product Image Set"
+    verbose_name_plural = "🖼️ Product Images & Gallery (Upload / Add / Replace)"
+
+    def get_extra(self, request, obj=None, **kwargs):
+        if obj is None or not obj.colors.exists():
+            return 1
+        return 0
 
 
 class OrderItemInline(admin.TabularInline):
@@ -312,18 +352,24 @@ class ProductAdmin(admin.ModelAdmin):
         StatusDropdownFilter,
     ]
     search_fields = ['id', 'productname', 'category', 'subcategory']
-    inlines = [ProductVariantInline, ProductColorInline]
+    inlines = [ProductColorInline, ProductVariantInline]
     list_per_page = 25
-    readonly_fields = ['category_id_display', 'category_string_display', 'subcategory_string_display']
+    readonly_fields = [
+        'product_images_overview',
+        'category_id_display',
+        'category_string_display',
+        'subcategory_string_display',
+    ]
 
     fieldsets = (
         ("1. Product Basic Information", {
             'fields': (
                 'productname',
                 ('product_type', 'status'),
+                'product_images_overview',
             )
         }),
-        ("2. Categories & Subcategories (Select Multiple)", {
+        ("2. Category & Subcategory", {
             'fields': (
                 'category_selector',
             )
@@ -363,14 +409,50 @@ class ProductAdmin(admin.ModelAdmin):
             form.instance.subcategory = ", ".join(s.subcategory for s in selected_subcats)
         form.instance.save()
 
+    @admin.display(description='Product Images')
+    def product_images_overview(self, obj):
+        thumbs = []
+        if obj and obj.pk:
+            for c in obj.colors.all():
+                for field_name in ('main_image', 'gallery1', 'gallery2', 'gallery3', 'gallery4', 'gallery5', 'gallery6'):
+                    f = getattr(c, field_name, None)
+                    if f:
+                        label = 'Main' if field_name == 'main_image' else field_name.replace('gallery', 'G')
+                        thumbs.append(
+                            format_html(
+                                '<a href="{}" target="_blank" rel="noopener" style="display:inline-flex;flex-direction:column;align-items:center;gap:2px;text-decoration:none;">'
+                                '<img src="{}" style="width:54px;height:54px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" />'
+                                '<span style="font-size:10px;color:#64748b;font-weight:600;">{}</span>'
+                                '</a>',
+                                f.url, f.url, label
+                            )
+                        )
+        thumbs_html = mark_safe("".join(thumbs)) if thumbs else mark_safe(
+            '<span style="font-size:12px;color:#64748b;">No images uploaded yet. Use the <strong>Product Images &amp; Gallery</strong> section below to upload images.</span>'
+        )
+        return format_html(
+            '{}{}'
+            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">'
+            '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">{}</div>'
+            '<button type="button" onclick="var el=document.getElementById(\'colors-group\'); if(el){{el.scrollIntoView({{behavior:\'smooth\',block:\'start\'}});}}" '
+            'style="padding:6px 12px;border-radius:6px;border:1px solid #417690;background:#417690;color:#fff;font-size:12px;font-weight:600;cursor:pointer;">'
+            'Add / Replace Images ↓</button>'
+            '</div>',
+            mark_safe(IMAGE_WIDGET_ASSETS_HTML),
+            mark_safe(RICH_TEXT_EDITOR_ASSETS_HTML),
+            thumbs_html,
+        )
+
     @admin.display(description='Image')
     def image_thumbnail(self, obj):
-        color = obj.colors.first()
-        if color and color.main_image:
-            return format_html(
-                '<img src="/uploaded_img/{}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 6px; border: 1px solid #ddd;" />',
-                color.main_image
-            )
+        for color in obj.colors.all():
+            for field_name in ('main_image', 'gallery1', 'gallery2', 'gallery3', 'gallery4', 'gallery5', 'gallery6'):
+                img_file = getattr(color, field_name, None)
+                if img_file:
+                    return format_html(
+                        '<img src="{}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 6px; border: 1px solid #ddd;" />',
+                        img_file.url
+                    )
         return "-"
 
     @admin.display(description='Price (Rs.)')
@@ -604,8 +686,9 @@ class OrderAdmin(admin.ModelAdmin):
 
 @admin.register(UserAccount)
 class UserAccountAdmin(admin.ModelAdmin):
-    list_display = ['id', 'name', 'number', 'email', 'created_at']
-    search_fields = ['name', 'number', 'email']
+    list_display = ['id', 'name', 'email', 'is_email_verified', 'number', 'created_at']
+    list_filter = ['is_email_verified', 'created_at']
+    search_fields = ['name', 'email', 'number']
 
 
 @admin.register(StoneAuthenticity)

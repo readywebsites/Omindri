@@ -1,15 +1,23 @@
 import json
 import hashlib
+import hmac
+import secrets
 import time
+from datetime import timedelta
 from decimal import Decimal
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.mail import EmailMultiAlternatives
+from django.core.validators import validate_email
 from django.http import JsonResponse, HttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Q, Min, Max, Avg, Count
 from django.core.paginator import Paginator
 
 from .models import (
     Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
-    ProductRating, UserAccount, CartItem, WishlistItem, Order, OrderItem,
+    ProductRating, UserAccount, EmailOTP, CartItem, WishlistItem, Order, OrderItem,
     Address, StoneAuthenticity, ContactMessage, Blog
 )
 
@@ -46,6 +54,27 @@ def hash_password(password):
     """Hash password with sha1 (compatible with legacy PHP database)."""
     return hashlib.sha1(password.encode('utf-8')).hexdigest()
 
+def _file_name(val):
+    """Safely extract relative file path string from a FieldFile or str."""
+    if not val:
+        return ''
+    return getattr(val, 'name', '') or str(val)
+
+
+def get_product_main_image(product, colors=None):
+    """Return the primary image path for a product, falling back to first gallery image."""
+    color_list = colors if colors is not None else list(product.colors.all())
+    for c in color_list:
+        main_img = _file_name(c.main_image)
+        if main_img:
+            return main_img
+        for i in range(1, 7):
+            gal_img = _file_name(getattr(c, f'gallery{i}', None))
+            if gal_img:
+                return gal_img
+    return ''
+
+
 def format_product_summary(product):
     """Format product for catalog cards and curations."""
     variants = list(product.variants.all())
@@ -57,7 +86,7 @@ def format_product_summary(product):
         round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice else 0.0
     )
 
-    main_img = colors[0].main_image if colors and colors[0].main_image else ''
+    main_img = get_product_main_image(product, colors=colors)
     image_url = f"uploaded_img/{main_img}" if main_img else ''
 
     # Ratings
@@ -439,23 +468,30 @@ def store_products_view(request):
             colors_data = []
             gallery = []
             for c in product.colors.all():
-                if c.main_image:
-                    gallery.append(c.main_image)
-                for i in range(1, 7):
-                    g = getattr(c, f'gallery{i}', '')
+                main_img = _file_name(c.main_image)
+                g1 = _file_name(c.gallery1)
+                g2 = _file_name(c.gallery2)
+                g3 = _file_name(c.gallery3)
+                g4 = _file_name(c.gallery4)
+                g5 = _file_name(c.gallery5)
+                g6 = _file_name(c.gallery6)
+                vid = _file_name(c.video)
+                if main_img:
+                    gallery.append(main_img)
+                for g in (g1, g2, g3, g4, g5, g6):
                     if g:
                         gallery.append(g)
                 colors_data.append({
                     'id': c.id,
                     'color_name': c.color_name,
-                    'main_image': c.main_image,
-                    'gallery1': c.gallery1,
-                    'gallery2': c.gallery2,
-                    'gallery3': c.gallery3,
-                    'gallery4': c.gallery4,
-                    'gallery5': c.gallery5,
-                    'gallery6': c.gallery6,
-                    'video': c.video,
+                    'main_image': main_img,
+                    'gallery1': g1,
+                    'gallery2': g2,
+                    'gallery3': g3,
+                    'gallery4': g4,
+                    'gallery5': g5,
+                    'gallery6': g6,
+                    'video': vid,
                 })
             # Deduplicate gallery
             gallery = list(dict.fromkeys(gallery))
@@ -727,15 +763,116 @@ def store_banners_view(request):
 
 
 # --------------------------------------------------------------------------
-# 6. STORE AUTH API VIEW
+# 6. STORE AUTH API VIEW (Email-Only OTP Verification via Google SMTP)
 # --------------------------------------------------------------------------
+OTP_EXPIRY_MINUTES = 10
+OTP_RESEND_COOLDOWN_SECONDS = 30
+OTP_MAX_ATTEMPTS = 5
+
+
+def _hash_email_otp(email, otp_code):
+    return hmac.new(
+        settings.SECRET_KEY.encode('utf-8'),
+        f"{email.lower()}:{otp_code}".encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _serialize_user(user):
+    return {
+        'id': user.id,
+        'name': user.name,
+        'email': user.email,
+        'number': user.number or '',
+        'is_email_verified': bool(user.is_email_verified),
+        'accountnumber': user.accountnumber,
+        'ifsccode': user.ifsccode,
+        'bankname': user.bankname,
+    }
+
+
+def _merge_guest_items_to_user(request, user_id_str):
+    """Preserve cart & wishlist items added while browsing as a guest."""
+    guest_ids = set()
+    guest_header = (request.headers.get('X-Guest-Id') or '').strip()
+    if guest_header:
+        guest_ids.add(guest_header)
+    if request.session.session_key:
+        guest_ids.add(str(request.session.session_key))
+    guest_ids.discard(user_id_str)
+
+    for gid in guest_ids:
+        for g_cart in CartItem.objects.filter(user_id=gid):
+            existing = CartItem.objects.filter(
+                user_id=user_id_str,
+                product=g_cart.product,
+                variant_text=g_cart.variant_text,
+            ).first()
+            if existing:
+                existing.quantity += g_cart.quantity
+                existing.save()
+                g_cart.delete()
+            else:
+                g_cart.user_id = user_id_str
+                g_cart.save()
+
+        for g_wish in WishlistItem.objects.filter(user_id=gid):
+            if WishlistItem.objects.filter(user_id=user_id_str, product=g_wish.product).exists():
+                g_wish.delete()
+            else:
+                g_wish.user_id = user_id_str
+                g_wish.save()
+
+
+def _send_otp_email(email, otp_code):
+    subject = f"{otp_code} is your Omindri verification code"
+    text_body = (
+        f"Namaste,\n\n"
+        f"Your Omindri email verification code is: {otp_code}\n\n"
+        f"This code is valid for {OTP_EXPIRY_MINUTES} minutes. "
+        f"Please do not share this code with anyone.\n\n"
+        f"If you did not request this login code, you can safely ignore this email.\n\n"
+        f"With blessings,\nTeam Omindri"
+    )
+    html_body = f"""
+    <div style="font-family: Georgia, 'Times New Roman', serif; background-color: #FAF4E8; padding: 32px 16px; color: #3A2B18;">
+      <div style="max-width: 520px; margin: 0 auto; background: #FFFDF9; border: 1px solid #E5D6B8; border-radius: 14px; overflow: hidden; box-shadow: 0 8px 24px rgba(110, 82, 42, 0.08);">
+        <div style="background: linear-gradient(135deg, #B8904C 0%, #8E6A30 100%); padding: 22px 24px; text-align: center;">
+          <h1 style="margin: 0; font-size: 24px; letter-spacing: 0.14em; color: #FFFDF9; font-weight: 600;">OMINDRI</h1>
+          <p style="margin: 4px 0 0; font-family: Arial, sans-serif; font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: #FAF4E8;">Consecrated Vedic &amp; Sacred Rudraksha</p>
+        </div>
+        <div style="padding: 28px 28px 24px; font-family: Arial, sans-serif; line-height: 1.6;">
+          <p style="margin: 0 0 12px; font-size: 15px; color: #3A2B18;">Namaste,</p>
+          <p style="margin: 0 0 20px; font-size: 14px; color: #5C4B37;">
+            Use the verification code below to sign in to your Omindri account. This code expires in <strong>{OTP_EXPIRY_MINUTES} minutes</strong>.
+          </p>
+          <div style="text-align: center; margin: 22px 0;">
+            <span style="display: inline-block; background: #FAF4E8; border: 1.5px solid #B99555; border-radius: 10px; padding: 14px 32px; font-size: 30px; font-weight: 700; letter-spacing: 0.3em; color: #3A2B18; font-family: 'Courier New', monospace;">{otp_code}</span>
+          </div>
+          <p style="margin: 20px 0 0; font-size: 12px; color: #8A765C;">
+            Never share this verification code with anyone. If you did not request this email, please ignore it.
+          </p>
+        </div>
+      </div>
+    </div>
+    """
+    msg = EmailMultiAlternatives(
+        subject=subject,
+        body=text_body,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        to=[email],
+    )
+    msg.attach_alternative(html_body, 'text/html')
+    msg.send(fail_silently=False)
+
+
 @csrf_exempt
 def store_auth_view(request):
     try:
         data = parse_request_data(request)
-        action = data.get('action') or request.GET.get('action') or 'check'
+        action = (data.get('action') or request.GET.get('action') or 'check').strip()
 
-        # 1. CHECK
+        # 1. CHECK SESSION
         if action == 'check':
             user_id = request.session.get('user_id')
             if user_id:
@@ -744,82 +881,155 @@ def store_auth_view(request):
                     return JsonResponse({
                         'success': True,
                         'authenticated': True,
-                        'user': {
-                            'id': user.id,
-                            'name': user.name,
-                            'number': user.number,
-                            'email': user.email,
-                            'accountnumber': user.accountnumber,
-                            'ifsccode': user.ifsccode,
-                            'bankname': user.bankname,
-                        }
+                        'user': _serialize_user(user),
                     })
             return JsonResponse({'success': True, 'authenticated': False, 'user': None})
 
-        # 2. LOGIN
-        if action == 'login':
-            number = (data.get('number') or '').strip()
-            password = (data.get('password') or '').strip()
-            if not number or not password:
-                return JsonResponse({'success': False, 'error': 'Mobile number and password are required'}, status=400)
+        # 2. SEND EMAIL VERIFICATION OTP
+        if action == 'send_otp':
+            email = (data.get('email') or '').strip().lower()
+            if not email:
+                return JsonResponse({'success': False, 'error': 'Please enter your email address.'}, status=400)
+            try:
+                validate_email(email)
+            except ValidationError:
+                return JsonResponse({'success': False, 'error': 'Please enter a valid email address.'}, status=400)
 
-            hashed = hash_password(password)
-            user = UserAccount.objects.filter(number=number).filter(Q(password=hashed) | Q(password=password)).first()
-            if user:
-                request.session['user_id'] = user.id
-                request.session['user_name'] = user.name
-                request.session['user_number'] = user.number
-                request.session['user_email'] = user.email
+            # Check SMTP configuration before generating OTP
+            if settings.EMAIL_BACKEND == 'django.core.mail.backends.smtp.EmailBackend':
+                if not settings.EMAIL_HOST_USER or not settings.EMAIL_HOST_PASSWORD:
+                    return JsonResponse({
+                        'success': False,
+                        'error': 'Email service is not configured yet. Please add EMAIL_HOST_USER and EMAIL_HOST_PASSWORD in backend/.env.',
+                    }, status=503)
 
+            now = timezone.now()
+            latest = EmailOTP.objects.filter(email=email).first()
+            if latest and (now - latest.created_at).total_seconds() < OTP_RESEND_COOLDOWN_SECONDS:
+                wait_sec = int(OTP_RESEND_COOLDOWN_SECONDS - (now - latest.created_at).total_seconds()) + 1
                 return JsonResponse({
-                    'success': True,
-                    'message': f"Welcome back, {user.name}!",
-                    'user': {
-                        'id': user.id,
-                        'name': user.name,
-                        'number': user.number,
-                        'email': user.email,
-                    }
-                })
-            else:
-                return JsonResponse({'success': False, 'error': 'Invalid mobile number or password'}, status=401)
+                    'success': False,
+                    'error': f'Please wait {wait_sec} seconds before requesting a new verification code.',
+                    'retry_after': wait_sec,
+                }, status=429)
 
-        # 3. REGISTER
-        if action == 'register':
-            name = (data.get('name') or '').strip()
-            email = (data.get('email') or '').strip()
-            number = (data.get('number') or '').strip()
-            password = (data.get('password') or '').strip()
+            otp_code = f"{secrets.randbelow(1000000):06d}"
+            try:
+                _send_otp_email(email, otp_code)
+            except Exception as mail_err:
+                return JsonResponse({
+                    'success': False,
+                    'error': f'Could not send verification email. Please verify your Gmail SMTP credentials in backend/.env. ({mail_err})',
+                }, status=502)
 
-            if not name or not email or not number or not password:
-                return JsonResponse({'success': False, 'error': 'All fields are required'}, status=400)
-
-            if UserAccount.objects.filter(number=number).exists():
-                return JsonResponse({'success': False, 'error': 'An account with this mobile number already exists'}, status=409)
-
-            hashed = hash_password(password)
-            user = UserAccount.objects.create(
-                name=name,
+            # Invalidate previous unused OTPs and store hashed OTP
+            EmailOTP.objects.filter(email=email, is_used=False).update(is_used=True)
+            EmailOTP.objects.create(
                 email=email,
-                number=number,
-                password=hashed
+                otp_hash=_hash_email_otp(email, otp_code),
+                expires_at=now + timedelta(minutes=OTP_EXPIRY_MINUTES),
             )
+
+            existing_user = UserAccount.objects.filter(email__iexact=email).first()
+            return JsonResponse({
+                'success': True,
+                'email': email,
+                'is_existing_user': bool(existing_user),
+                'expires_in_minutes': OTP_EXPIRY_MINUTES,
+                'cooldown_seconds': OTP_RESEND_COOLDOWN_SECONDS,
+                'message': f'A 6-digit verification code has been sent to {email}.',
+            })
+
+        # 3. VERIFY EMAIL OTP & SIGN IN / REGISTER
+        if action == 'verify_otp':
+            email = (data.get('email') or '').strip().lower()
+            otp_code = ''.join(ch for ch in str(data.get('otp') or '') if ch.isdigit())
+            name = (data.get('name') or '').strip()
+
+            if not email or len(otp_code) != 6:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Please enter your email and the 6-digit verification code.',
+                }, status=400)
+
+            record = EmailOTP.objects.filter(email=email, is_used=False).first()
+            if not record:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'No active verification code found. Please request a new code.',
+                }, status=400)
+
+            if timezone.now() > record.expires_at:
+                record.is_used = True
+                record.save(update_fields=['is_used'])
+                return JsonResponse({
+                    'success': False,
+                    'error': 'This verification code has expired. Please request a new code.',
+                }, status=400)
+
+            if record.attempts >= OTP_MAX_ATTEMPTS:
+                record.is_used = True
+                record.save(update_fields=['is_used'])
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Too many invalid attempts. Please request a new verification code.',
+                }, status=429)
+
+            expected_hash = _hash_email_otp(email, otp_code)
+            if not hmac.compare_digest(record.otp_hash, expected_hash):
+                record.attempts += 1
+                if record.attempts >= OTP_MAX_ATTEMPTS:
+                    record.is_used = True
+                record.save(update_fields=['attempts', 'is_used'])
+                remaining = max(0, OTP_MAX_ATTEMPTS - record.attempts)
+                return JsonResponse({
+                    'success': False,
+                    'error': (
+                        f'Invalid verification code. {remaining} attempt(s) remaining.'
+                        if remaining > 0
+                        else 'Too many invalid attempts. Please request a new verification code.'
+                    ),
+                }, status=400)
+
+            # OTP Verified!
+            record.is_used = True
+            record.save(update_fields=['is_used'])
+
+            user = UserAccount.objects.filter(email__iexact=email).first()
+            is_new_user = False
+            if user:
+                updated_fields = []
+                if not user.is_email_verified:
+                    user.is_email_verified = True
+                    updated_fields.append('is_email_verified')
+                if name and (not user.name or user.name == 'Devotee'):
+                    user.name = name
+                    updated_fields.append('name')
+                if updated_fields:
+                    user.save(update_fields=updated_fields)
+            else:
+                is_new_user = True
+                fallback_name = email.split('@')[0].replace('.', ' ').replace('_', ' ').strip().title() or 'Devotee'
+                user = UserAccount.objects.create(
+                    name=name or fallback_name,
+                    email=email,
+                    is_email_verified=True,
+                )
+
+            _merge_guest_items_to_user(request, str(user.id))
 
             request.session['user_id'] = user.id
             request.session['user_name'] = user.name
-            request.session['user_number'] = user.number
+            request.session['user_number'] = user.number or ''
             request.session['user_email'] = user.email
 
             return JsonResponse({
                 'success': True,
-                'message': 'Registration successful! Welcome to Omindri.',
-                'user': {
-                    'id': user.id,
-                    'name': user.name,
-                    'number': user.number,
-                    'email': user.email,
-                }
-            }, status=201)
+                'authenticated': True,
+                'is_new_user': is_new_user,
+                'message': f"Welcome to Omindri, {user.name}!" if is_new_user else f"Welcome back, {user.name}!",
+                'user': _serialize_user(user),
+            })
 
         # 4. LOGOUT
         if action == 'logout':
@@ -836,28 +1046,27 @@ def store_auth_view(request):
             if not user:
                 return JsonResponse({'success': False, 'error': 'User not found'}, status=404)
 
-            user.name = (data.get('name') or user.name).strip()
-            user.email = (data.get('email') or user.email).strip()
-            user.number = (data.get('number') or user.number).strip()
-            user.accountnumber = (data.get('accountnumber') or user.accountnumber).strip()
-            user.ifsccode = (data.get('ifsccode') or user.ifsccode).strip()
-            user.bankname = (data.get('bankname') or user.bankname).strip()
+            new_name = (data.get('name') or '').strip()
+            if new_name:
+                user.name = new_name
+            if 'number' in data:
+                raw_num = (data.get('number') or '').strip()
+                user.number = raw_num or None
+            if 'accountnumber' in data:
+                user.accountnumber = (data.get('accountnumber') or '').strip()
+            if 'ifsccode' in data:
+                user.ifsccode = (data.get('ifsccode') or '').strip()
+            if 'bankname' in data:
+                user.bankname = (data.get('bankname') or '').strip()
             user.save()
 
             request.session['user_name'] = user.name
+            request.session['user_number'] = user.number or ''
 
             return JsonResponse({
                 'success': True,
                 'message': 'Profile updated successfully',
-                'user': {
-                    'id': user.id,
-                    'name': user.name,
-                    'email': user.email,
-                    'number': user.number,
-                    'accountnumber': user.accountnumber,
-                    'ifsccode': user.ifsccode,
-                    'bankname': user.bankname,
-                }
+                'user': _serialize_user(user),
             })
 
         return JsonResponse({'success': False, 'error': 'Invalid action'}, status=400)
@@ -894,8 +1103,7 @@ def store_cart_view(request):
             if not variant:
                 variant = product.variants.first()
 
-            color = product.colors.first()
-            main_img = color.main_image if color else ''
+            main_img = get_product_main_image(product)
             saleprice = variant.saleprice if variant else Decimal('0.00')
             mrp = variant.mrp if variant and variant.mrp else saleprice
             v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
@@ -1173,8 +1381,7 @@ def store_wishlist_view(request):
             if action == 'add' and pid > 0:
                 product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
                 if product:
-                    color = product.colors.first()
-                    main_img = color.main_image if color else ''
+                    main_img = get_product_main_image(product)
                     variant = product.variants.first()
                     saleprice = variant.saleprice if variant else Decimal('0.00')
 
@@ -1196,8 +1403,7 @@ def store_wishlist_view(request):
                 else:
                     product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
                     if product:
-                        color = product.colors.first()
-                        main_img = color.main_image if color else ''
+                        main_img = get_product_main_image(product)
                         variant = product.variants.first()
                         saleprice = variant.saleprice if variant else Decimal('0.00')
 
