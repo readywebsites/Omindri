@@ -16,6 +16,10 @@ urlpatterns = [
     path('products.php', views.store_products_view, name='products_php'),
     path('products', views.store_products_view, name='products'),
 
+    # Reviews
+    path('store_reviews.php', views.store_reviews_view, name='store_reviews_php'),
+    path('store_reviews', views.store_reviews_view, name='store_reviews'),
+
     # Categories
     path('store_categories.php', views.store_categories_view, name='store_categories_php'),
     path('store_categories', views.store_categories_view, name='store_categories'),

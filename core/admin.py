@@ -1,13 +1,16 @@
 from django.contrib import admin
 from django import forms
 from django.db import models
+from django.http import HttpResponseRedirect
+from django.urls import reverse
 from django.utils.html import format_html, mark_safe
 from django.utils.translation import gettext_lazy as _
 
 from .models import (
     Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
-    ProductRating, UserAccount, CartItem, WishlistItem, Order, OrderItem,
-    Address, StoneAuthenticity, ContactMessage, Blog
+    ProductRating, ProductReview, CustomerReview, UserAccount, CartItem,
+    WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
+    ContactMessage, Blog
 )
 from .admin_widgets import (
     SimpleCategorySubcategoryWidget,
@@ -657,6 +660,172 @@ class BannerAdmin(admin.ModelAdmin):
             '</div>',
             t, st
         )
+
+
+@admin.register(ProductReview)
+class ProductReviewAdmin(admin.ModelAdmin):
+    """
+    Level 1: Clean list showing product image, product name, and review count.
+    Clicking any product opens Level 2: the list of customer names who reviewed that product.
+    """
+    list_display = ['product_thumbnail', 'product_title', 'reviews_count']
+    list_display_links = ['product_thumbnail', 'product_title', 'reviews_count']
+    search_fields = ['product__productname']
+    ordering = ['-updated_at', '-id']
+
+    def has_add_permission(self, request):
+        return False
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .select_related('product')
+            .prefetch_related('product__colors')
+            .annotate(_reviews_count=models.Count('reviews'))
+        )
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        url = f"{reverse('admin:core_customerreview_changelist')}?product_review__id__exact={object_id}"
+        return HttpResponseRedirect(url)
+
+    @admin.display(description='Image')
+    def product_thumbnail(self, obj):
+        if obj and obj.product:
+            for color in obj.product.colors.all():
+                for field_name in ('main_image', 'gallery1', 'gallery2'):
+                    img_file = getattr(color, field_name, None)
+                    if img_file:
+                        return format_html(
+                            '<img src="{}" style="width: 48px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid #ddd;" />',
+                            img_file.url,
+                        )
+        return '-'
+
+    @admin.display(description='Product Name', ordering='product__productname')
+    def product_title(self, obj):
+        return format_html('<strong>{}</strong>', obj.product.productname)
+
+    @admin.display(description='Reviews', ordering='_reviews_count')
+    def reviews_count(self, obj):
+        count = getattr(obj, '_reviews_count', obj.reviews.count())
+        label = 'Review' if count == 1 else 'Reviews'
+        return format_html(
+            '<span style="display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(185,149,85,0.18);border:1px solid rgba(185,149,85,0.45);color:#d4a654;">{} {}</span>',
+            count,
+            label,
+        )
+
+
+@admin.register(CustomerReview)
+class CustomerReviewAdmin(admin.ModelAdmin):
+    """
+    Level 2 (filtered by product): Clean list of customer names who posted reviews for that product.
+    Level 3 (clicking customer name): Full detailed review view.
+    Hidden from the top-level Admin sidebar so only 'Product Reviews' is shown.
+    """
+    list_display = ['customer_name']
+    list_display_links = ['customer_name']
+    search_fields = ['user_name', 'review']
+    ordering = ['-created_at', '-id']
+    readonly_fields = ['product_link_header', 'rating_stars_preview', 'created_at']
+    fields = ['product_link_header', 'user_name', 'rating', 'rating_stars_preview', 'review', 'created_at']
+
+    def get_model_perms(self, request):
+        # Hide from the main admin index/sidebar while keeping full drill-down access
+        return {}
+
+    def has_add_permission(self, request):
+        return False
+
+    def lookup_allowed(self, lookup, value, request=None):
+        if lookup in ('product_review__id__exact', 'product_review', 'product__id__exact'):
+            return True
+        if request is not None:
+            return super().lookup_allowed(lookup, value, request)
+        return super().lookup_allowed(lookup, value)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .select_related('product', 'product_review')
+            .prefetch_related('product__colors')
+        )
+
+    def changelist_view(self, request, extra_context=None):
+        extra_context = extra_context or {}
+        pr_id = request.GET.get('product_review__id__exact')
+        if pr_id and str(pr_id).isdigit():
+            pr = ProductReview.objects.select_related('product').filter(pk=int(pr_id)).first()
+            if pr:
+                extra_context['title'] = f"Customers who reviewed: {pr.product.productname}"
+        return super().changelist_view(request, extra_context=extra_context)
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        extra_context = extra_context or {}
+        obj = self.get_object(request, object_id)
+        if obj:
+            extra_context['title'] = f"Review by {obj.user_name}"
+        return super().change_view(request, object_id, form_url=form_url, extra_context=extra_context)
+
+    def response_post_save_change(self, request, obj):
+        if obj and obj.product_review_id:
+            url = f"{reverse('admin:core_customerreview_changelist')}?product_review__id__exact={obj.product_review_id}"
+            return HttpResponseRedirect(url)
+        return HttpResponseRedirect(reverse('admin:core_productreview_changelist'))
+
+    def delete_model(self, request, obj):
+        pr_id = obj.product_review_id
+        super().delete_model(request, obj)
+        if pr_id and not CustomerReview.objects.filter(product_review_id=pr_id).exists():
+            ProductReview.objects.filter(pk=pr_id).delete()
+
+    def response_delete(self, request, obj_display, obj_id):
+        return HttpResponseRedirect(reverse('admin:core_productreview_changelist'))
+
+    @admin.display(description='Customer Name', ordering='user_name')
+    def customer_name(self, obj):
+        return format_html('<strong>{}</strong>', obj.user_name)
+
+    @admin.display(description='Product')
+    def product_link_header(self, obj):
+        if not obj or not obj.product:
+            return '-'
+        back_to_customers = f"{reverse('admin:core_customerreview_changelist')}?product_review__id__exact={obj.product_review_id}"
+        back_to_products = reverse('admin:core_productreview_changelist')
+        thumb = ''
+        for color in obj.product.colors.all():
+            for field_name in ('main_image', 'gallery1', 'gallery2'):
+                img_file = getattr(color, field_name, None)
+                if img_file:
+                    thumb = f'<img src="{img_file.url}" style="width:42px;height:42px;object-fit:cover;border-radius:6px;border:1px solid #ddd;" />'
+                    break
+            if thumb:
+                break
+        return format_html(
+            '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">'
+            '{}'
+            '<div>'
+            '<div style="font-size:14px;font-weight:700;color:#1e293b;">{}</div>'
+            '<div style="margin-top:4px;display:flex;gap:12px;font-size:12px;">'
+            '<a href="{}">← Back to Customers List</a>'
+            '<a href="{}">All Product Reviews</a>'
+            '</div>'
+            '</div>'
+            '</div>',
+            mark_safe(thumb),
+            obj.product.productname,
+            back_to_customers,
+            back_to_products,
+        )
+
+    @admin.display(description='Stars')
+    def rating_stars_preview(self, obj):
+        if not obj:
+            return '-'
+        stars = '★' * obj.rating + '☆' * (5 - obj.rating)
+        return format_html('<span style="color:#d97706;font-size:16px;font-weight:700;">{} ({}/5)</span>', stars, obj.rating)
 
 
 @admin.register(ProductRating)

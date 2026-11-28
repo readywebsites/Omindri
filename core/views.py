@@ -1,6 +1,7 @@
 import json
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -17,8 +18,9 @@ from django.core.paginator import Paginator
 
 from .models import (
     Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
-    ProductRating, UserAccount, EmailOTP, CartItem, WishlistItem, Order, OrderItem,
-    Address, StoneAuthenticity, ContactMessage, Blog
+    ProductRating, ProductReview, CustomerReview, UserAccount, EmailOTP,
+    CartItem, WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
+    ContactMessage, Blog
 )
 
 # --------------------------------------------------------------------------
@@ -75,6 +77,107 @@ def get_product_main_image(product, colors=None):
     return ''
 
 
+def get_combined_product_reviews(product):
+    """
+    Combine newly submitted CustomerReview entries (newest first) with
+    existing pre-loaded ProductRating entries (kept untouched).
+    """
+    customer_revs = list(product.customer_reviews.all().order_by('-created_at', '-id'))
+    legacy_revs = list(product.ratings.all().order_by('-created_at', '-id'))
+
+    reviews_data = []
+    all_scores = []
+
+    for r in customer_revs:
+        all_scores.append(r.rating)
+        reviews_data.append({
+            'id': f"cr-{r.id}",
+            'user_name': r.user_name,
+            'rating': r.rating,
+            'review': r.review,
+            'image': '',
+            'source': 'customer',
+            'created_at': r.created_at.strftime('%Y-%m-%d'),
+        })
+
+    for r in legacy_revs:
+        all_scores.append(r.rating)
+        reviews_data.append({
+            'id': f"pr-{r.id}",
+            'user_name': r.user_name,
+            'rating': r.rating,
+            'review': r.review,
+            'image': r.image,
+            'source': 'existing',
+            'created_at': r.created_at.strftime('%Y-%m-%d'),
+        })
+
+    total_ratings = len(all_scores)
+    avg_rating = round(sum(all_scores) / total_ratings, 1) if total_ratings else 5.0
+    return reviews_data, avg_rating, total_ratings
+
+
+def _save_customer_review(request, data):
+    """Shared handler to persist a review grouped by product in ProductReview + CustomerReview."""
+    pid_raw = data.get('pid') or data.get('product_id') or 0
+    try:
+        pid = int(pid_raw)
+    except (TypeError, ValueError):
+        pid = 0
+    if not pid:
+        return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
+
+    product = Product.objects.filter(id=pid).first()
+    if not product:
+        return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+    user_name = str(data.get('user_name') or data.get('name') or '').strip()
+    review_text = str(data.get('review') or data.get('comment') or '').strip()
+    if not user_name:
+        return JsonResponse({'success': False, 'error': 'Please enter your name.'}, status=400)
+    if not review_text:
+        return JsonResponse({'success': False, 'error': 'Please write your review.'}, status=400)
+
+    try:
+        rating_val = max(1, min(5, int(data.get('rating') or 5)))
+    except (TypeError, ValueError):
+        rating_val = 5
+
+    user_id = request.session.get('user_id') or get_identifier(request) or 'guest'
+
+    review_group, _ = ProductReview.objects.get_or_create(product=product)
+    created = CustomerReview.objects.create(
+        product_review=review_group,
+        product=product,
+        user_id=str(user_id),
+        user_name=user_name[:255],
+        rating=rating_val,
+        review=review_text,
+    )
+
+    reviews_data, avg_rating, total_ratings = get_combined_product_reviews(product)
+    created_payload = {
+        'id': f"cr-{created.id}",
+        'user_name': created.user_name,
+        'rating': created.rating,
+        'review': created.review,
+        'image': '',
+        'source': 'customer',
+        'created_at': created.created_at.strftime('%Y-%m-%d'),
+    }
+
+    return JsonResponse({
+        'success': True,
+        'message': 'Thank you! Your review has been published.',
+        'review': created_payload,
+        'reviews': reviews_data,
+        'rating_summary': {
+            'avg_rating': avg_rating,
+            'total_ratings': total_ratings,
+        },
+    }, status=201)
+
+
 def format_product_summary(product):
     """Format product for catalog cards and curations."""
     variants = list(product.variants.all())
@@ -89,10 +192,12 @@ def format_product_summary(product):
     main_img = get_product_main_image(product, colors=colors)
     image_url = f"uploaded_img/{main_img}" if main_img else ''
 
-    # Ratings
-    ratings = list(product.ratings.all())
-    rating_count = len(ratings)
-    avg_rating = round(sum(r.rating for r in ratings) / rating_count, 1) if rating_count else 5.0
+    # Ratings (existing + newly posted customer reviews)
+    legacy_ratings = list(product.ratings.all())
+    cust_ratings = list(product.customer_reviews.all())
+    all_ratings = legacy_ratings + cust_ratings
+    rating_count = len(all_ratings)
+    avg_rating = round(sum(r.rating for r in all_ratings) / rating_count, 1) if rating_count else 5.0
 
     return {
         'id': product.id,
@@ -101,6 +206,7 @@ def format_product_summary(product):
         'category': product.category,
         'subcategory': product.subcategory,
         'product_type': product.product_type,
+        'buy_purpose': product.buy_purpose or '',
         'productshortdescription': product.productshortdescription,
         'saleprice': saleprice,
         'mrp': mrp,
@@ -416,6 +522,47 @@ def bootstrap_view(request):
 
 
 # --------------------------------------------------------------------------
+# 3B. STORE REVIEWS API VIEW (GET product reviews / POST new review)
+# --------------------------------------------------------------------------
+@csrf_exempt
+def store_reviews_view(request):
+    try:
+        if request.method == 'POST':
+            data = parse_request_data(request)
+            return _save_customer_review(request, data)
+
+        pid_raw = request.GET.get('pid') or request.GET.get('product_id') or request.GET.get('id') or 0
+        try:
+            pid = int(pid_raw)
+        except (TypeError, ValueError):
+            pid = 0
+        if not pid:
+            return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
+
+        product = (
+            Product.objects.filter(id=pid)
+            .prefetch_related('ratings', 'customer_reviews')
+            .first()
+        )
+        if not product:
+            return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
+
+        reviews_data, avg_rating, total_ratings = get_combined_product_reviews(product)
+        return JsonResponse({
+            'success': True,
+            'product_id': product.id,
+            'productname': product.productname,
+            'reviews': reviews_data,
+            'rating_summary': {
+                'avg_rating': avg_rating,
+                'total_ratings': total_ratings,
+            },
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# --------------------------------------------------------------------------
 # 3. STORE PRODUCTS API VIEW (and Products API)
 # --------------------------------------------------------------------------
 @csrf_exempt
@@ -425,32 +572,8 @@ def store_products_view(request):
         action = data.get('action') or request.GET.get('action')
 
         # 0. Submit Rating / Review
-        if request.method == 'POST' and action == 'submit_rating':
-            pid = int(data.get('pid') or 0)
-            if not pid:
-                return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
-
-            product = Product.objects.filter(id=pid).first()
-            if not product:
-                return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
-
-            user_id = request.session.get('user_id') or 'guest'
-            user_name = (data.get('user_name') or 'Devotee').strip()
-            rating_val = max(1, min(5, int(data.get('rating') or 5)))
-            review_text = (data.get('review') or '').strip()
-
-            ProductRating.objects.create(
-                product=product,
-                user_id=str(user_id),
-                user_name=user_name,
-                rating=rating_val,
-                review=review_text
-            )
-
-            return JsonResponse({
-                'success': True,
-                'message': 'Thank you! Your sacred review and rating has been submitted.'
-            }, status=201)
+        if request.method == 'POST' and action in ('submit_rating', 'submit_review'):
+            return _save_customer_review(request, data)
 
         # 1. Single Product Detail (?id=<pid>)
         product_id = request.GET.get('id')
@@ -458,7 +581,7 @@ def store_products_view(request):
             pid = int(product_id)
             product = (
                 Product.objects.filter(id=pid)
-                .prefetch_related('variants', 'colors', 'ratings', 'categories', 'subcategories')
+                .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews', 'categories', 'subcategories')
                 .first()
             )
             if not product:
@@ -512,18 +635,8 @@ def store_products_view(request):
                     'sku': v.sku or f"SKU-{product.id}-{v.id}",
                 })
 
-            # Ratings & Reviews
-            ratings = list(product.ratings.all().order_by('-created_at'))
-            total_ratings = len(ratings)
-            avg_rating = round(sum(r.rating for r in ratings) / total_ratings, 1) if total_ratings else 5.0
-            reviews_data = [{
-                'id': r.id,
-                'user_name': r.user_name,
-                'rating': r.rating,
-                'review': r.review,
-                'image': r.image,
-                'created_at': r.created_at.strftime('%Y-%m-%d %H:%M:%S'),
-            } for r in ratings[:20]]
+            # Ratings & Reviews (existing + newly posted customer reviews)
+            reviews_data, avg_rating, total_ratings = get_combined_product_reviews(product)
 
             # Dynamic category + subcategory recommended products
             related_products = get_recommended_products(product, limit=8)
@@ -555,9 +668,12 @@ def store_products_view(request):
                 'image': gallery[0] if gallery else '',
                 'image_url': f"uploaded_img/{gallery[0]}" if gallery else '',
                 'gallery': gallery,
+                'avg_rating': avg_rating,
+                'rating_count': total_ratings,
+                'total_ratings': total_ratings,
                 'rating_summary': {
                     'avg_rating': avg_rating,
-                    'total_ratings': total_ratings or 15,
+                    'total_ratings': total_ratings,
                 },
                 'reviews': reviews_data,
                 'related_products': related_products,
@@ -1687,35 +1803,208 @@ def store_search_view(request):
 # --------------------------------------------------------------------------
 # 11. VERIFY STONE API VIEW
 # --------------------------------------------------------------------------
+_CERT_TOKEN_SYNONYMS = {
+    'shree': 'shri',
+    'rudraksh': 'rudraksha',
+    'natura': 'natural',
+    'leb': 'lab',
+    'napali': 'nepali',
+    'chakras': 'chakra',
+    'bracelets': 'bracelet',
+    'malas': 'mala',
+    'frames': 'frame',
+    'yantras': 'yantra',
+    'anklets': 'anklet',
+    'idols': 'idol',
+    'stones': 'stone',
+    'crystals': 'crystal',
+}
+
+_CERT_GENERIC_TOKENS = {
+    'with', 'and', 'for', 'the', 'of', 'in', 'to', 'your', 'claim', 'free',
+    'har', 'ghar', 'mein', 'natural', 'stone', 'premium', 'certified', 'lab',
+    'nepali', 'nepal', 'handcrafted', 'handmade', 'balance', 'original',
+    'authentic', 'pure', 'raw', 'wooden', 'wood', 'real', 'pro', 'ultimate',
+}
+
+_CERT_PRODUCT_TYPES = {
+    'bracelet', 'mala', 'rudraksha', 'yantra', 'frame', 'anklet',
+    'rakhi', 'idol', 'pen', 'coin',
+}
+
+
+def _normalize_cert_tokens(text):
+    raw_tokens = re.findall(r'[a-z0-9]+', (text or '').lower())
+    return [_CERT_TOKEN_SYNONYMS.get(t, t) for t in raw_tokens]
+
+
+def _find_matching_product_for_certificate(query_name, cert_product_name='', candidates=None):
+    """Find the best matching Product record for a verified certificate product name."""
+    if candidates is None:
+        candidates = list(Product.objects.filter(status='active').prefetch_related('colors'))
+        if not candidates:
+            candidates = list(Product.objects.all().prefetch_related('colors'))
+    if not candidates:
+        return None
+
+    search_names = []
+    for name in (cert_product_name, query_name):
+        cleaned = (name or '').strip()
+        if cleaned and cleaned.lower() not in [s.lower() for s in search_names]:
+            search_names.append(cleaned)
+
+    # 1. Exact case-insensitive productname match
+    for name in search_names:
+        name_low = name.lower()
+        for prod in candidates:
+            if (prod.productname or '').strip().lower() == name_low:
+                if get_product_main_image(prod):
+                    return prod
+
+    # 2. Weighted token-overlap scoring with product-type and numeric awareness
+    primary_query = search_names[0] if search_names else ''
+    q_tokens = _normalize_cert_tokens(primary_query)
+    if not q_tokens:
+        return None
+
+    q_set = set(q_tokens)
+    q_core = {t for t in q_set if t not in _CERT_GENERIC_TOKENS}
+    q_types = q_set & _CERT_PRODUCT_TYPES
+    q_nums = {t for t in q_set if t.isdigit()}
+
+    best_prod = None
+    best_score = 0.0
+
+    for prod in candidates:
+        if not get_product_main_image(prod):
+            continue
+        p_name = (prod.productname or '').strip()
+        p_tokens = _normalize_cert_tokens(p_name)
+        if not p_tokens:
+            continue
+
+        p_set = set(p_tokens)
+        p_core = {t for t in p_set if t not in _CERT_GENERIC_TOKENS}
+        p_types = p_set & _CERT_PRODUCT_TYPES
+        p_nums = {t for t in p_set if t.isdigit()}
+
+        common_core = q_core & p_core
+        common_all = q_set & p_set
+        if not common_core and not common_all:
+            continue
+
+        score = 0.0
+        if primary_query.lower() in p_name.lower():
+            score += 6.0
+
+        score += len(common_core) * 5.0
+        for num_tok in (q_nums & p_nums):
+            score += 6.0
+        if q_nums and p_nums and not (q_nums & p_nums):
+            score -= 10.0
+
+        matched_types = q_types & p_types
+        extra_types = p_types - q_types
+        missing_types = q_types - p_types
+        score += len(matched_types) * 4.5
+        score -= len(missing_types) * 5.0
+        score -= len(extra_types) * 4.0
+
+        score += len(common_all - common_core) * 0.6
+        extra_core = p_core - q_core
+        score -= len(extra_core) * 0.45
+
+        if score > best_score:
+            best_score = score
+            best_prod = prod
+
+    return best_prod if best_score >= 4.0 else None
+
+
+def _serialize_certificate(cert, query_name='', product_candidates=None):
+    """Serialize a StoneAuthenticity record enriched with its matched Product image."""
+    matched_product = _find_matching_product_for_certificate(
+        query_name or cert.product_name,
+        cert.product_name,
+        candidates=product_candidates,
+    )
+    matched_product_img = get_product_main_image(matched_product) if matched_product else ''
+    raw_cert_img = (cert.certificate_image or '').strip()
+
+    if matched_product_img:
+        resolved_img = f"uploaded_img/{matched_product_img}"
+    elif raw_cert_img and raw_cert_img.lower() not in ('about-1.jpg', 'about-2.jpg', 'about-3.jpg'):
+        resolved_img = f"uploaded_img/{raw_cert_img}"
+    else:
+        resolved_img = ''
+
+    return {
+        'id': cert.id,
+        'product_name': cert.product_name,
+        'batch_number': cert.batch_number,
+        'certificate_number': cert.certificate_number,
+        'lab_name': cert.lab_name,
+        'gem_origin': cert.gem_origin,
+        'authenticity_grade': cert.authenticity_grade,
+        'verified_date': cert.verified_date.strftime('%Y-%m-%d'),
+        'certificate_image': resolved_img,
+        'product_image': resolved_img,
+        'matched_product_id': matched_product.id if matched_product else None,
+        'matched_product_name': matched_product.productname if matched_product else cert.product_name,
+    }
+
+
 @csrf_exempt
 def verify_stone_view(request):
     try:
+        # GET: return list of all certified products for the searchable dropdown
+        if request.method == 'GET' and not request.GET.get('product_name') and not request.GET.get('cert_id'):
+            product_candidates = list(Product.objects.filter(status='active').prefetch_related('colors'))
+            if not product_candidates:
+                product_candidates = list(Product.objects.all().prefetch_related('colors'))
+
+            certs = StoneAuthenticity.objects.all().order_by('product_name', 'id')
+            items = [
+                _serialize_certificate(c, product_candidates=product_candidates)
+                for c in certs
+            ]
+            return JsonResponse({
+                'success': True,
+                'count': len(items),
+                'certificates': items,
+            })
+
         data = parse_request_data(request)
+        cert_id = data.get('cert_id') or data.get('id')
         product_name = (data.get('product_name') or '').strip()
         batch_number = (data.get('batch_number') or '').strip()
 
-        if not product_name or not batch_number:
-            return JsonResponse({
-                'success': False,
-                'error': 'Please provide both Product Name and Batch Number to verify certificate.'
-            }, status=400)
+        cert = None
+        if cert_id:
+            try:
+                cert = StoneAuthenticity.objects.filter(id=int(cert_id)).first()
+            except (TypeError, ValueError):
+                cert = None
 
-        cert = StoneAuthenticity.objects.filter(
-            Q(product_name__icontains=product_name) & Q(batch_number__iexact=batch_number)
-        ).first()
+        if not cert:
+            if not product_name:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Please select a certified product to verify its certificate.'
+                }, status=400)
+
+            if batch_number:
+                cert = StoneAuthenticity.objects.filter(
+                    Q(product_name__icontains=product_name) & Q(batch_number__iexact=batch_number)
+                ).first()
+            else:
+                cert = (
+                    StoneAuthenticity.objects.filter(product_name__iexact=product_name).first()
+                    or StoneAuthenticity.objects.filter(product_name__icontains=product_name).first()
+                )
 
         if cert:
-            img = cert.certificate_image or 'about-1.jpg'
-            cert_dict = {
-                'product_name': cert.product_name,
-                'batch_number': cert.batch_number,
-                'certificate_number': cert.certificate_number,
-                'lab_name': cert.lab_name,
-                'gem_origin': cert.gem_origin,
-                'authenticity_grade': cert.authenticity_grade,
-                'verified_date': cert.verified_date.strftime('%Y-%m-%d'),
-                'certificate_image': f"uploaded_img/{img}",
-            }
+            cert_dict = _serialize_certificate(cert, query_name=product_name)
             return JsonResponse({
                 'success': True,
                 'verified': True,
@@ -1726,7 +2015,7 @@ def verify_stone_view(request):
             return JsonResponse({
                 'success': False,
                 'verified': False,
-                'error': f"No certified record found for batch '{batch_number}' with product '{product_name}'. Please verify the details on your Omindri authenticity card."
+                'error': f"No certified record found for '{product_name}'. Please select a product from the certified products list."
             }, status=404)
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)

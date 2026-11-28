@@ -212,6 +212,75 @@ class ProductRating(models.Model):
         return f"{self.user_name} ({self.rating}/5) on {self.product.productname}"
 
 
+class ProductReview(models.Model):
+    """
+    Grouped review container per Product in Django Admin.
+    When any customer posts a review for a product, that product is added here,
+    and clicking it displays all reviews submitted for that product.
+    """
+    product = models.OneToOneField(
+        Product,
+        on_delete=models.CASCADE,
+        related_name='review_collection',
+        verbose_name='Product',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'product_reviews'
+        verbose_name = 'Product Review'
+        verbose_name_plural = 'Product Reviews'
+        ordering = ['-updated_at', '-id']
+
+    def __str__(self):
+        count = self.reviews.count()
+        return f"{self.product.productname} ({count} {'review' if count == 1 else 'reviews'})"
+
+
+class CustomerReview(models.Model):
+    """
+    Individual user-submitted product review saved under its ProductReview group.
+    """
+    product_review = models.ForeignKey(
+        ProductReview,
+        on_delete=models.CASCADE,
+        related_name='reviews',
+        verbose_name='Product Review Group',
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name='customer_reviews',
+        verbose_name='Product',
+    )
+    user_id = models.CharField(max_length=100, blank=True, default='guest')
+    user_name = models.CharField(max_length=255, default='Devotee', verbose_name='Reviewer Name')
+    rating = models.PositiveSmallIntegerField(default=5, verbose_name='Rating (1-5)')
+    review = models.TextField(verbose_name='Review Text')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'customer_reviews'
+        verbose_name = 'Customer Review'
+        verbose_name_plural = 'Customer Reviews'
+        ordering = ['-created_at', '-id']
+
+    def save(self, *args, **kwargs):
+        if self.product_review_id and not self.product_id:
+            self.product = self.product_review.product
+        elif self.product_id and not self.product_review_id:
+            group, _ = ProductReview.objects.get_or_create(product=self.product)
+            self.product_review = group
+        self.rating = max(1, min(5, int(self.rating or 5)))
+        super().save(*args, **kwargs)
+        if self.product_review_id:
+            ProductReview.objects.filter(pk=self.product_review_id).update(updated_at=self.created_at)
+
+    def __str__(self):
+        return f"{self.user_name} ({self.rating}/5) — {self.product.productname}"
+
+
 class UserAccount(models.Model):
     name = models.CharField(max_length=255)
     number = models.CharField(max_length=50, blank=True, null=True, default=None, db_index=True)
