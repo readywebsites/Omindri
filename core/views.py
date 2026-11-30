@@ -1,16 +1,18 @@
 import json
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import time
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_email
-from django.http import JsonResponse, HttpResponse
+from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Q, Min, Max, Avg, Count
@@ -1043,6 +1045,7 @@ def store_auth_view(request):
             try:
                 _send_otp_email(email, otp_code)
             except Exception as mail_err:
+                logging.getLogger(__name__).exception('Failed to send OTP email to %s', email)
                 return JsonResponse({
                     'success': False,
                     'error': f'Could not send verification email. Please verify your Gmail SMTP credentials in backend/.env. ({mail_err})',
@@ -1278,7 +1281,11 @@ def store_cart_view(request):
                     CartItem.objects.filter(id=cart_id, user_email__iexact=email).delete()
 
             elif request.method == 'POST' and action == 'clear':
-                CartItem.objects.filter(user_email__iexact=email).delete()
+                CartItem.objects.filter(
+                    Q(user_email__iexact=email) | Q(user_id=email) | Q(user_id=str(user.id))
+                ).delete()
+                request.session['guest_cart'] = []
+                request.session.modified = True
 
             cart_items = CartItem.objects.filter(user_email__iexact=email).order_by('-id')
             items_data = []
@@ -1389,6 +1396,7 @@ def store_cart_view(request):
         elif request.method == 'POST' and action == 'clear':
             guest_cart = []
             request.session['guest_cart'] = []
+            request.session.modified = True
 
         return JsonResponse({
             'success': True,
@@ -1400,8 +1408,212 @@ def store_cart_view(request):
 
 
 # --------------------------------------------------------------------------
-# 8. STORE ORDERS & ADDRESSES API VIEW
+# 8. STORE ORDERS, ADDRESSES & PAYU PAYMENT GATEWAY VIEWS
 # --------------------------------------------------------------------------
+def _clear_order_cart(request, user=None, email='', user_id=''):
+    """Remove ordered items from DB cart (for logged-in users) and guest session cart."""
+    filters = Q()
+    resolved_email = (email or (user.email if user and user.email else '')).strip().lower()
+    resolved_uid = str(user.id) if user else str(user_id or '').strip()
+
+    if resolved_email:
+        filters |= Q(user_email__iexact=resolved_email) | Q(user_id__iexact=resolved_email)
+    if resolved_uid and resolved_uid != '0':
+        filters |= Q(user_id=resolved_uid)
+
+    if filters:
+        CartItem.objects.filter(filters).delete()
+
+    if hasattr(request, 'session'):
+        request.session['guest_cart'] = []
+        request.session.modified = True
+
+
+def _sanitize_payu_field(value, max_len=100, default=''):
+    """Strip pipe/control chars that would corrupt PayU SHA-512 hash concatenation."""
+    cleaned = re.sub(r'[|\r\n\t]+', ' ', str(value or '')).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    return (cleaned[:max_len] if cleaned else default)
+
+
+def _payu_request_hash(
+    key, txnid, amount, productinfo, firstname, email, salt,
+    udf1='', udf2='', udf3='', udf4='', udf5='',
+):
+    """Official PayU India Hosted Checkout SHA-512 request hash."""
+    hash_string = (
+        f"{key}|{txnid}|{amount}|{productinfo}|{firstname}|{email}|"
+        f"{udf1}|{udf2}|{udf3}|{udf4}|{udf5}||||||{salt}"
+    )
+    return hashlib.sha512(hash_string.encode('utf-8')).hexdigest().lower()
+
+
+def _payu_verify_response_hash(payload, salt):
+    """Official PayU India reverse SHA-512 hash verification for surl/furl/webhook."""
+    status = str(payload.get('status') or '')
+    key = str(payload.get('key') or '')
+    txnid = str(payload.get('txnid') or '')
+    amount = str(payload.get('amount') or '')
+    productinfo = str(payload.get('productinfo') or '')
+    firstname = str(payload.get('firstname') or '')
+    email = str(payload.get('email') or '')
+    udf1 = str(payload.get('udf1') or '')
+    udf2 = str(payload.get('udf2') or '')
+    udf3 = str(payload.get('udf3') or '')
+    udf4 = str(payload.get('udf4') or '')
+    udf5 = str(payload.get('udf5') or '')
+    additional_charges = str(payload.get('additionalCharges') or '').strip()
+    received_hash = str(payload.get('hash') or '').strip().lower()
+
+    if not received_hash or not salt:
+        return False
+
+    base_seq = (
+        f"{salt}|{status}||||||{udf5}|{udf4}|{udf3}|{udf2}|{udf1}|"
+        f"{email}|{firstname}|{productinfo}|{amount}|{txnid}|{key}"
+    )
+    hash_string = f"{additional_charges}|{base_seq}" if additional_charges else base_seq
+    expected_hash = hashlib.sha512(hash_string.encode('utf-8')).hexdigest().lower()
+    return hmac.compare_digest(expected_hash, received_hash)
+
+
+def _resolve_payu_callback_base(request):
+    configured = getattr(settings, 'PAYU_CALLBACK_BASE_URL', '').strip().rstrip('/')
+    if configured:
+        return configured
+    origin = request.build_absolute_uri('/').rstrip('/')
+    # Ensure live domains always receive HTTPS callbacks so HTTP->HTTPS redirects never strip PayU POST body
+    if origin.startswith('http://') and not re.match(r'^http://(localhost|127\.0\.0\.1)(:\d+)?$', origin, re.IGNORECASE):
+        origin = 'https://' + origin[len('http://'):]
+    return origin
+
+
+def _resolve_local_frontend_origin(request):
+    origin = (request.headers.get('Origin') or '').strip().rstrip('/')
+    if origin and re.match(r'^https?://(localhost|127\.0\.0\.1)(:\d+)?$', origin, re.IGNORECASE):
+        return origin
+    return ''
+
+
+def _find_order_from_payu_payload(payload):
+    udf1 = str(payload.get('udf1') or '').strip()
+    if udf1.isdigit():
+        order = Order.objects.filter(id=int(udf1)).first()
+        if order:
+            return order
+    txnid = str(payload.get('txnid') or '').strip()
+    m = re.match(r'^OMN(\d+)T', txnid, re.IGNORECASE)
+    if m:
+        return Order.objects.filter(id=int(m.group(1))).first()
+    return None
+
+
+def _process_payu_callback_payload(request, payload, is_webhook=False):
+    logger = logging.getLogger(__name__)
+    payu_key = getattr(settings, 'PAYU_MERCHANT_KEY', '').strip()
+    payu_salt = getattr(settings, 'PAYU_MERCHANT_SALT', '').strip()
+
+    order = _find_order_from_payu_payload(payload)
+    status = str(payload.get('status') or '').strip().lower()
+    txnid = str(payload.get('txnid') or '').strip()
+    mihpayid = str(payload.get('mihpayid') or '').strip()
+    amount_raw = str(payload.get('amount') or '').strip()
+    payload_key = str(payload.get('key') or '').strip()
+    udf2_email = str(payload.get('udf2') or payload.get('email') or '').strip().lower()
+    udf3_origin = str(payload.get('udf3') or '').strip().rstrip('/')
+    error_message = str(
+        payload.get('error_Message') or payload.get('error_message') or payload.get('field9') or ''
+    ).strip()
+
+    frontend_base = (
+        udf3_origin
+        if re.match(r'^https?://(localhost|127\.0\.0\.1)(:\d+)?$', udf3_origin, re.IGNORECASE)
+        else ''
+    )
+
+    if not order:
+        logger.warning('PayU callback received for unknown order. txnid=%s udf1=%s', txnid, payload.get('udf1'))
+        if is_webhook:
+            return JsonResponse({'success': False, 'error': 'Order not found'}, status=404)
+        qs = urlencode({'payment': 'failed', 'reason': 'Order record not found.'})
+        return HttpResponseRedirect(f"{frontend_base}/checkout?{qs}")
+
+    hash_valid = bool(payu_key and payu_salt and payload_key == payu_key and _payu_verify_response_hash(payload, payu_salt))
+
+    amount_valid = False
+    try:
+        paid_amount = Decimal(amount_raw).quantize(Decimal('0.01'))
+        expected_amount = order.total_price.quantize(Decimal('0.01'))
+        amount_valid = (paid_amount == expected_amount)
+    except (InvalidOperation, ValueError, TypeError):
+        amount_valid = False
+
+    if status == 'success' and hash_valid and amount_valid:
+        if order.payment_status in ('pending', 'cancelled', ''):
+            order.payment_status = 'confirmed'
+        ref = mihpayid or txnid
+        if ref:
+            order.method = f"online payment (PayU #{ref})"[:100]
+        else:
+            order.method = 'online payment (PayU)'
+        order.save(update_fields=['payment_status', 'method'])
+
+        _clear_order_cart(
+            request,
+            user=_get_logged_in_user(request),
+            email=order.email or udf2_email,
+            user_id=order.user_id,
+        )
+
+        if is_webhook:
+            return JsonResponse({
+                'success': True,
+                'order_id': order.id,
+                'order_status': order.payment_status,
+                'order_status_label': order.get_order_status_label(),
+            })
+
+        qs = urlencode({'order_id': order.id, 'payment': 'success', 'txnid': txnid})
+        return HttpResponseRedirect(f"{frontend_base}/order-complete?{qs}")
+
+    # Failed, cancelled, or tampered payment
+    reason = error_message or 'Payment could not be verified or was cancelled.'
+    if not hash_valid:
+        logger.warning('PayU callback hash verification failed for order #%s (txnid=%s)', order.id, txnid)
+        reason = 'Payment verification failed. If money was debited, please contact support with your transaction ID.'
+    elif not amount_valid and status == 'success':
+        logger.warning('PayU callback amount mismatch for order #%s: expected=%s got=%s', order.id, order.total_price, amount_raw)
+        reason = 'Payment amount verification mismatch. Please contact support.'
+
+    if order.payment_status == 'pending':
+        order.payment_status = 'cancelled'
+        order.save(update_fields=['payment_status'])
+
+    if is_webhook:
+        return JsonResponse({'success': False, 'order_id': order.id, 'error': reason}, status=400)
+
+    qs = urlencode({'payment': 'failed', 'order_id': order.id, 'reason': reason[:220]})
+    return HttpResponseRedirect(f"{frontend_base}/checkout?{qs}")
+
+
+@csrf_exempt
+def payu_success_view(request):
+    payload = request.POST.dict() if request.method == 'POST' else request.GET.dict()
+    return _process_payu_callback_payload(request, payload, is_webhook=False)
+
+
+@csrf_exempt
+def payu_failure_view(request):
+    payload = request.POST.dict() if request.method == 'POST' else request.GET.dict()
+    return _process_payu_callback_payload(request, payload, is_webhook=False)
+
+
+@csrf_exempt
+def payu_webhook_view(request):
+    payload = parse_request_data(request)
+    return _process_payu_callback_payload(request, payload, is_webhook=True)
+
+
 @csrf_exempt
 def store_orders_view(request):
     try:
@@ -1417,9 +1629,29 @@ def store_orders_view(request):
             email = (data.get('email') or (user.email if user else '')).strip().lower()
             method = (data.get('method') or 'cash on delivery').strip().lower()
             address = (data.get('address') or '').strip()
+            is_cod = ('cash' in method or 'cod' in method)
 
             if not name or not number or not address:
                 return JsonResponse({'success': False, 'error': 'Name, phone number, and delivery address are required'}, status=400)
+
+            if not is_cod:
+                if not email:
+                    return JsonResponse(
+                        {'success': False, 'error': 'Please enter a valid email address to proceed with PayU online payment.'},
+                        status=400,
+                    )
+                try:
+                    validate_email(email)
+                except ValidationError:
+                    return JsonResponse({'success': False, 'error': 'Please enter a valid email address for online payment.'}, status=400)
+
+                payu_key = getattr(settings, 'PAYU_MERCHANT_KEY', '').strip()
+                payu_salt = getattr(settings, 'PAYU_MERCHANT_SALT', '').strip()
+                if not payu_key or not payu_salt:
+                    return JsonResponse({
+                        'success': False,
+                        'error': 'PayU online payment is not configured yet. Please add PAYU_MERCHANT_KEY and PAYU_MERCHANT_SALT in backend/.env.',
+                    }, status=503)
 
             order_lines = []
             if user and user.email:
@@ -1455,7 +1687,7 @@ def store_orders_view(request):
                 prod_names.append(f"{line['product_name']} ({line['quantity']})")
 
             shipping = Decimal('70.00') if (0 < subtotal < Decimal('999.00')) else Decimal('0.00')
-            total_price = subtotal + shipping
+            total_price = (subtotal + shipping).quantize(Decimal('0.01'))
             total_products_str = ', '.join(prod_names)
 
             order = Order.objects.create(
@@ -1463,11 +1695,11 @@ def store_orders_view(request):
                 name=name,
                 number=number,
                 email=email,
-                method=method,
+                method='cash on delivery' if is_cod else 'online payment (PayU - Pending)',
                 address=address,
                 total_products=total_products_str,
                 total_price=total_price,
-                payment_status='pending'
+                payment_status='pending',
             )
 
             for line in order_lines:
@@ -1481,29 +1713,83 @@ def store_orders_view(request):
                     product_image=line['product_image'],
                 )
 
-            # Clear cart on COD
-            if 'cash' in method or 'cod' in method:
-                if user and user.email:
-                    CartItem.objects.filter(user_email__iexact=user.email).delete()
-                else:
-                    request.session['guest_cart'] = []
+            # Cash on Delivery: confirm order creation and clear cart immediately
+            if is_cod:
+                _clear_order_cart(request, user=user, email=email, user_id=user_id)
                 return JsonResponse({
                     'success': True,
                     'order_id': order.id,
                     'method': 'cash on delivery',
                     'total_price': float(total_price),
+                    'cart_cleared': True,
                     'message': 'Order placed successfully! Cash on delivery selected.'
                 }, status=201)
 
-            # Online Payment
-            merchant_order_id = f"ORD_{order.id}_{int(time.time())}"
+            # Online Payment via PayU Hosted Checkout:
+            # Cart stays intact until PayU confirms payment in /api/payu/success/
+            payu_key = getattr(settings, 'PAYU_MERCHANT_KEY', '').strip()
+            payu_salt = getattr(settings, 'PAYU_MERCHANT_SALT', '').strip()
+            payu_url = getattr(settings, 'PAYU_BASE_URL', 'https://test.payu.in/_payment').strip()
+
+            txnid = f"OMN{order.id}T{int(time.time())}"[:25]
+            amount_str = f"{total_price:.2f}"
+            productinfo = _sanitize_payu_field(f"Omindri Order {order.id}", max_len=95, default='Omindri Order')
+            firstname = _sanitize_payu_field(name.split(' ')[0] if name else 'Customer', max_len=60, default='Customer')
+            phone_digits = re.sub(r'\D', '', number)
+            payu_phone = phone_digits[-10:] if len(phone_digits) >= 10 else phone_digits
+
+            callback_base = _resolve_payu_callback_base(request)
+            surl = f"{callback_base}/api/payu/success/"
+            furl = f"{callback_base}/api/payu/failure/"
+
+            udf1 = str(order.id)
+            udf2 = (user.email.strip().lower() if (user and user.email) else email)
+            udf3 = _resolve_local_frontend_origin(request)
+            udf4 = ''
+            udf5 = ''
+
+            hash_val = _payu_request_hash(
+                key=payu_key,
+                txnid=txnid,
+                amount=amount_str,
+                productinfo=productinfo,
+                firstname=firstname,
+                email=email,
+                salt=payu_salt,
+                udf1=udf1,
+                udf2=udf2,
+                udf3=udf3,
+                udf4=udf4,
+                udf5=udf5,
+            )
+
             return JsonResponse({
                 'success': True,
                 'order_id': order.id,
                 'method': 'online payment',
-                'merchant_order_id': merchant_order_id,
-                'redirect_url': f"/order-complete?order_id={order.id}"
-            })
+                'payment_gateway': 'payu',
+                'total_price': float(total_price),
+                'cart_cleared': False,
+                'txnid': txnid,
+                'payu_url': payu_url,
+                'payu_params': {
+                    'key': payu_key,
+                    'txnid': txnid,
+                    'amount': amount_str,
+                    'productinfo': productinfo,
+                    'firstname': firstname,
+                    'email': email,
+                    'phone': payu_phone,
+                    'surl': surl,
+                    'furl': furl,
+                    'udf1': udf1,
+                    'udf2': udf2,
+                    'udf3': udf3,
+                    'udf4': udf4,
+                    'udf5': udf5,
+                    'hash': hash_val,
+                },
+            }, status=201)
 
         # 2. GET USER ORDERS (by user_id OR verified email)
         if action == 'get_orders':
@@ -1536,6 +1822,8 @@ def store_orders_view(request):
                     'address': o.address,
                     'total_products': o.total_products,
                     'total_price': float(o.total_price),
+                    'order_status': o.payment_status,
+                    'order_status_label': o.get_order_status_label(),
                     'payment_status': o.payment_status,
                     'placed_on': o.placed_on.strftime('%Y-%m-%d %H:%M:%S'),
                     'items': items,
@@ -1638,7 +1926,10 @@ def store_orders_view(request):
                 'success': True,
                 'order': {
                     'id': order.id,
+                    'name': order.name,
                     'placed_on': order.placed_on.strftime('%Y-%m-%d'),
+                    'order_status': order.payment_status,
+                    'order_status_label': order.get_order_status_label(),
                     'payment_status': order.payment_status,
                     'method': order.method,
                     'total_price': float(order.total_price),

@@ -845,12 +845,39 @@ class ProductRatingAdmin(admin.ModelAdmin):
         return (obj.review[:60] + '...') if len(obj.review) > 60 else obj.review
 
 
+class OrderAdminForm(forms.ModelForm):
+    payment_status = forms.ChoiceField(
+        label='Order Status',
+        choices=Order.ORDER_STATUS_CHOICES,
+        widget=forms.Select(attrs={'style': 'min-width: 190px; padding: 5px 8px; border-radius: 5px; font-weight: 600;'}),
+    )
+
+    class Meta:
+        model = Order
+        fields = '__all__'
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        current = (getattr(self.instance, 'payment_status', '') or '').strip()
+        choice_keys = [k for k, _ in self.fields['payment_status'].choices]
+        if current and current not in choice_keys:
+            self.fields['payment_status'].choices = [(current, current.replace('_', ' ').title())] + list(
+                self.fields['payment_status'].choices
+            )
+
+
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
-    list_display = ['id', 'name', 'number', 'method', 'total_price', 'payment_status', 'placed_on']
+    form = OrderAdminForm
+    list_display = ['id', 'name', 'email', 'number', 'method', 'total_price', 'payment_status', 'placed_on']
+    list_display_links = ['id', 'name']
+    list_editable = ['payment_status']
     list_filter = ['payment_status', 'method', 'placed_on']
     search_fields = ['id', 'name', 'number', 'email', 'address']
     inlines = [OrderItemInline]
+
+    def get_changelist_form(self, request, **kwargs):
+        return OrderAdminForm
 
 
 @admin.register(UserAccount)

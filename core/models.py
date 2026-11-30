@@ -354,6 +354,19 @@ class WishlistItem(models.Model):
 
 
 class Order(models.Model):
+    ORDER_STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('confirmed', 'Confirmed'),
+        ('processing', 'Processing / Consecration'),
+        ('packed', 'Packed'),
+        ('shipped', 'Shipped'),
+        ('out_for_delivery', 'Out for Delivery'),
+        ('delivered', 'Delivered'),
+        ('completed', 'Completed'),
+        ('cancelled', 'Cancelled'),
+        ('refunded', 'Refunded'),
+    ]
+
     user_id = models.CharField(max_length=100, default='0', db_index=True)
     name = models.CharField(max_length=255)
     number = models.CharField(max_length=50)
@@ -362,12 +375,24 @@ class Order(models.Model):
     address = models.TextField()
     total_products = models.CharField(max_length=255, blank=True, default='')
     total_price = models.DecimalField(max_digits=10, decimal_places=2)
-    payment_status = models.CharField(max_length=50, default='pending')
+    payment_status = models.CharField(
+        max_length=50,
+        choices=ORDER_STATUS_CHOICES,
+        default='pending',
+        verbose_name='Order Status',
+    )
     placed_on = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         db_table = 'orders'
         ordering = ['-id']
+
+    def get_order_status_label(self):
+        raw = (self.payment_status or 'pending').strip()
+        choice_map = dict(self.ORDER_STATUS_CHOICES)
+        if raw.lower() in choice_map:
+            return choice_map[raw.lower()]
+        return raw.replace('_', ' ').title()
 
     def __str__(self):
         return f"Order #{self.id} - {self.name} (Rs. {self.total_price})"

@@ -40,6 +40,14 @@ urlpatterns = [
     path('store_orders.php', views.store_orders_view, name='store_orders_php'),
     path('store_orders', views.store_orders_view, name='store_orders'),
 
+    # PayU India Payment Gateway Callbacks
+    path('payu/success/', views.payu_success_view, name='payu_success'),
+    path('payu/success', views.payu_success_view, name='payu_success_noslash'),
+    path('payu/failure/', views.payu_failure_view, name='payu_failure'),
+    path('payu/failure', views.payu_failure_view, name='payu_failure_noslash'),
+    path('payu/webhook/', views.payu_webhook_view, name='payu_webhook'),
+    path('payu/webhook', views.payu_webhook_view, name='payu_webhook_noslash'),
+
     # Wishlist
     path('store_wishlist.php', views.store_wishlist_view, name='store_wishlist_php'),
     path('store_wishlist', views.store_wishlist_view, name='store_wishlist'),

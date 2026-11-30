@@ -1,3 +1,4 @@
+import hashlib
 import re
 import shutil
 import tempfile
@@ -15,6 +16,7 @@ from .models import (
     CartItem,
     Category,
     EmailOTP,
+    Order,
     Product,
     ProductColor,
     ProductRating,
@@ -464,3 +466,367 @@ class SyncLocalDataSnapshotTests(TestCase):
         # Verify creating a brand-new product afterwards gets a fresh PK > max existing PK
         new_prod = Product.objects.create(productname='Fresh Server Product', status='active')
         self.assertGreater(new_prod.pk, 128)
+
+
+class PlaceOrderClearsCartTests(TestCase):
+    def setUp(self):
+        self.product = Product.objects.create(productname='5 Mukhi Rudraksha', status='active')
+        ProductVariant.objects.create(
+            product=self.product,
+            weight_unit='Standard',
+            mrp='1500.00',
+            saleprice='1100.00',
+            quantity=10,
+        )
+        self.user = UserAccount.objects.create(
+            name='Rohan Verma',
+            email='rohan@example.com',
+            is_email_verified=True,
+        )
+
+    def _login_client(self, client):
+        sess = client.session
+        sess['user_id'] = self.user.id
+        sess['user_email'] = self.user.email
+        sess.save()
+
+    def test_logged_in_cod_and_online_orders_clear_cart(self):
+        # 1. Cash on Delivery clears cart immediately upon order placement
+        client = self.client_class()
+        self._login_client(client)
+
+        add_resp = client.post(
+            '/api/store_cart.php',
+            {'action': 'add', 'pid': self.product.pk, 'quantity': 2},
+            content_type='application/json',
+        )
+        self.assertEqual(add_resp.status_code, 200)
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 1)
+
+        order_resp = client.post(
+            '/api/store_orders.php',
+            {
+                'action': 'place_order',
+                'name': 'Rohan Verma',
+                'number': '9876543210',
+                'email': self.user.email,
+                'method': 'cash on delivery',
+                'address': '12 Temple Road, Budaun, UP - 243601',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(order_resp.status_code, 201)
+        self.assertTrue(order_resp.json()['success'])
+        self.assertTrue(order_resp.json()['cart_cleared'])
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 0)
+
+        cart_after = client.get('/api/store_cart.php').json()
+        self.assertEqual(cart_after['cart']['total_items'], 0)
+        self.assertEqual(cart_after['cart']['items'], [])
+
+    def test_guest_cod_and_online_orders_clear_session_cart(self):
+        client = self.client_class()
+        add_resp = client.post(
+            '/api/store_cart.php',
+            {'action': 'add', 'pid': self.product.pk, 'quantity': 1},
+            content_type='application/json',
+        )
+        self.assertEqual(add_resp.status_code, 200)
+        self.assertEqual(add_resp.json()['cart']['total_items'], 1)
+
+        order_resp = client.post(
+            '/api/store_orders.php',
+            {
+                'action': 'place_order',
+                'name': 'Guest Buyer',
+                'number': '9876543210',
+                'email': 'guest@example.com',
+                'method': 'cash on delivery',
+                'address': '45 Market St, Delhi - 110001',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(order_resp.status_code, 201)
+        self.assertTrue(order_resp.json()['success'])
+
+        cart_after = client.get('/api/store_cart.php').json()
+        self.assertEqual(cart_after['cart']['total_items'], 0)
+        self.assertEqual(cart_after['cart']['items'], [])
+
+
+class PayUPaymentIntegrationTests(TestCase):
+    def setUp(self):
+        self.product = Product.objects.create(productname='Siddh Pyrite Frame', status='active')
+        ProductVariant.objects.create(
+            product=self.product,
+            weight_unit='Standard',
+            mrp='1800.00',
+            saleprice='1200.00',
+            quantity=10,
+        )
+        self.user = UserAccount.objects.create(
+            name='Kavita Rao',
+            email='kavita@example.com',
+            is_email_verified=True,
+        )
+
+    def _login_client(self, client):
+        sess = client.session
+        sess['user_id'] = self.user.id
+        sess['user_email'] = self.user.email
+        sess.save()
+
+    @override_settings(PAYU_MERCHANT_KEY='', PAYU_MERCHANT_SALT='')
+    def test_payu_returns_503_when_credentials_not_configured(self):
+        client = self.client_class()
+        self._login_client(client)
+        client.post('/api/store_cart.php', {'action': 'add', 'pid': self.product.pk, 'quantity': 1}, content_type='application/json')
+
+        resp = client.post(
+            '/api/store_orders.php',
+            {
+                'action': 'place_order',
+                'name': 'Kavita Rao',
+                'number': '9876543210',
+                'email': self.user.email,
+                'method': 'online payment',
+                'address': '10 Temple St, Pune - 411001',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn('PAYU_MERCHANT_KEY', resp.json()['error'])
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 1)
+
+    @override_settings(
+        PAYU_MERCHANT_KEY='testkey123',
+        PAYU_MERCHANT_SALT='testsalt456',
+        PAYU_BASE_URL='https://test.payu.in/_payment',
+    )
+    def test_payu_hosted_checkout_success_confirms_order_and_clears_cart(self):
+        client = self.client_class()
+        self._login_client(client)
+        client.post('/api/store_cart.php', {'action': 'add', 'pid': self.product.pk, 'quantity': 1}, content_type='application/json')
+
+        # 1. Initiate PayU online payment
+        init_resp = client.post(
+            '/api/store_orders.php',
+            {
+                'action': 'place_order',
+                'name': 'Kavita Rao',
+                'number': '9876543210',
+                'email': self.user.email,
+                'method': 'online payment',
+                'address': '10 Temple St, Pune - 411001',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(init_resp.status_code, 201)
+        data = init_resp.json()
+        self.assertTrue(data['success'])
+        self.assertEqual(data['payment_gateway'], 'payu')
+        self.assertEqual(data['payu_url'], 'https://test.payu.in/_payment')
+        self.assertFalse(data['cart_cleared'])
+
+        params = data['payu_params']
+        order = Order.objects.get(pk=data['order_id'])
+        self.assertEqual(order.payment_status, 'pending')
+
+        # Verify forward SHA-512 hash matches PayU formula
+        expected_fwd = hashlib.sha512(
+            f"{params['key']}|{params['txnid']}|{params['amount']}|{params['productinfo']}|"
+            f"{params['firstname']}|{params['email']}|{params['udf1']}|{params['udf2']}|"
+            f"{params['udf3']}|{params['udf4']}|{params['udf5']}||||||testsalt456".encode('utf-8')
+        ).hexdigest().lower()
+        self.assertEqual(params['hash'], expected_fwd)
+
+        # Cart is still preserved before payment finishes
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 1)
+
+        # 2. Simulate PayU POST callback to surl with valid reverse SHA-512 hash
+        reverse_hash = hashlib.sha512(
+            f"testsalt456|success||||||{params['udf5']}|{params['udf4']}|{params['udf3']}|"
+            f"{params['udf2']}|{params['udf1']}|{params['email']}|{params['firstname']}|"
+            f"{params['productinfo']}|{params['amount']}|{params['txnid']}|{params['key']}".encode('utf-8')
+        ).hexdigest().lower()
+
+        cb_resp = client.post(
+            '/api/payu/success/',
+            {
+                'status': 'success',
+                'key': params['key'],
+                'txnid': params['txnid'],
+                'mihpayid': '403993715532098765',
+                'amount': params['amount'],
+                'productinfo': params['productinfo'],
+                'firstname': params['firstname'],
+                'email': params['email'],
+                'udf1': params['udf1'],
+                'udf2': params['udf2'],
+                'udf3': params['udf3'],
+                'udf4': params['udf4'],
+                'udf5': params['udf5'],
+                'hash': reverse_hash,
+            },
+        )
+        self.assertEqual(cb_resp.status_code, 302)
+        self.assertIn(f'/order-complete?order_id={order.id}&payment=success', cb_resp['Location'])
+
+        # 3. Order is now Confirmed & cart is cleared!
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'confirmed')
+        self.assertIn('403993715532098765', order.method)
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 0)
+
+    @override_settings(
+        PAYU_MERCHANT_KEY='testkey123',
+        PAYU_MERCHANT_SALT='testsalt456',
+        PAYU_BASE_URL='https://test.payu.in/_payment',
+    )
+    def test_payu_failure_or_tampered_hash_cancels_order_and_keeps_cart(self):
+        client = self.client_class()
+        self._login_client(client)
+        client.post('/api/store_cart.php', {'action': 'add', 'pid': self.product.pk, 'quantity': 1}, content_type='application/json')
+
+        init_resp = client.post(
+            '/api/store_orders.php',
+            {
+                'action': 'place_order',
+                'name': 'Kavita Rao',
+                'number': '9876543210',
+                'email': self.user.email,
+                'method': 'online payment',
+                'address': '10 Temple St, Pune - 411001',
+            },
+            content_type='application/json',
+        )
+        params = init_resp.json()['payu_params']
+        order = Order.objects.get(pk=init_resp.json()['order_id'])
+
+        # Simulate forged hash on surl -> must reject and preserve cart
+        bad_resp = client.post(
+            '/api/payu/success/',
+            {
+                'status': 'success',
+                'key': params['key'],
+                'txnid': params['txnid'],
+                'amount': params['amount'],
+                'productinfo': params['productinfo'],
+                'firstname': params['firstname'],
+                'email': params['email'],
+                'udf1': params['udf1'],
+                'udf2': params['udf2'],
+                'hash': 'tampered_invalid_hash',
+            },
+        )
+        self.assertEqual(bad_resp.status_code, 302)
+        self.assertIn('/checkout?payment=failed', bad_resp['Location'])
+
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'cancelled')
+        self.assertEqual(CartItem.objects.filter(user_email=self.user.email).count(), 1)
+
+
+class OrderStatusAdminAndDashboardTests(TestCase):
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            username='orderadmin',
+            email='admin@omindri.com',
+            password='testpassword123',
+        )
+        self.customer = UserAccount.objects.create(
+            name='Meera Joshi',
+            email='meera@example.com',
+            is_email_verified=True,
+        )
+        self.order = Order.objects.create(
+            user_id=str(self.customer.id),
+            name=self.customer.name,
+            number='9876543210',
+            email=self.customer.email,
+            method='cash on delivery',
+            address='21 Sacred Lane, Jaipur - 302001',
+            total_products='Nepali Rudraksha (1)',
+            total_price='1299.00',
+            payment_status='pending',
+        )
+
+    def test_admin_order_status_dropdown_updates_and_reflects_in_dashboard_api(self):
+        # 1. Admin changelist shows Order Status <select> dropdown inline
+        self.client.force_login(self.admin_user)
+        list_url = reverse('admin:core_order_changelist')
+        list_resp = self.client.get(list_url)
+        self.assertEqual(list_resp.status_code, 200)
+        list_html = list_resp.content.decode('utf-8')
+        self.assertIn('<select name="form-0-payment_status"', list_html)
+        self.assertIn('<option value="shipped">Shipped</option>', list_html)
+        self.assertIn('<option value="delivered">Delivered</option>', list_html)
+
+        # 2. Admin updates order status directly from the changelist dropdown
+        changelist_post = self.client.post(
+            list_url,
+            {
+                'form-TOTAL_FORMS': '1',
+                'form-INITIAL_FORMS': '1',
+                'form-MIN_NUM_FORMS': '0',
+                'form-MAX_NUM_FORMS': '1000',
+                'form-0-id': str(self.order.pk),
+                'form-0-payment_status': 'shipped',
+                '_save': 'Save',
+            },
+        )
+        self.assertEqual(changelist_post.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.payment_status, 'shipped')
+
+        # 3. Admin detail page also renders the Order Status <select> dropdown and saves
+        change_url = reverse('admin:core_order_change', args=[self.order.pk])
+        change_resp = self.client.get(change_url)
+        self.assertEqual(change_resp.status_code, 200)
+        self.assertIn('<select name="payment_status"', change_resp.content.decode('utf-8'))
+
+        detail_post = self.client.post(
+            change_url,
+            {
+                'user_id': self.order.user_id,
+                'name': self.order.name,
+                'number': self.order.number,
+                'email': self.order.email,
+                'method': self.order.method,
+                'address': self.order.address,
+                'total_products': self.order.total_products,
+                'total_price': str(self.order.total_price),
+                'payment_status': 'out_for_delivery',
+                'items-TOTAL_FORMS': '0',
+                'items-INITIAL_FORMS': '0',
+                'items-MIN_NUM_FORMS': '0',
+                'items-MAX_NUM_FORMS': '1000',
+            },
+        )
+        self.assertEqual(detail_post.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.payment_status, 'out_for_delivery')
+
+        # 4. Customer Account Dashboard API immediately reflects the updated status on that order
+        customer_client = self.client_class()
+        sess = customer_client.session
+        sess['user_id'] = self.customer.id
+        sess['user_email'] = self.customer.email
+        sess.save()
+
+        dash_resp = customer_client.get('/api/store_orders.php?action=get_orders')
+        self.assertEqual(dash_resp.status_code, 200)
+        orders_list = dash_resp.json()['orders']
+        self.assertEqual(len(orders_list), 1)
+        self.assertEqual(orders_list[0]['id'], self.order.pk)
+        self.assertEqual(orders_list[0]['order_status'], 'out_for_delivery')
+        self.assertEqual(orders_list[0]['order_status_label'], 'Out for Delivery')
+        self.assertEqual(orders_list[0]['payment_status'], 'out_for_delivery')
+
+        # 5. Track Order API also reflects the updated status
+        track_resp = customer_client.get(f'/api/store_orders.php?action=track_order&order_id={self.order.pk}')
+        self.assertEqual(track_resp.status_code, 200)
+        tracked = track_resp.json()['order']
+        self.assertEqual(tracked['order_status'], 'out_for_delivery')
+        self.assertEqual(tracked['order_status_label'], 'Out for Delivery')

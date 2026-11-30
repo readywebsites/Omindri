@@ -23,7 +23,7 @@ def _load_dotenv(env_path: Path):
             key, val = line.split('=', 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
-            if key and key not in os.environ:
+            if key and (key not in os.environ or not os.environ[key].strip()):
                 os.environ[key] = val
     except Exception:
         pass
@@ -216,11 +216,25 @@ EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').strip().lower() in ('1', 'true', 'yes', 'on')
 EMAIL_USE_SSL = os.environ.get('EMAIL_USE_SSL', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '').strip()
-EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip()
-DEFAULT_FROM_EMAIL = os.environ.get(
-    'DEFAULT_FROM_EMAIL',
-    f'Omindri <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'Omindri <no-reply@omindri.com>',
-).strip()
+EMAIL_HOST_PASSWORD = ''.join(os.environ.get('EMAIL_HOST_PASSWORD', '').split())
+DEFAULT_FROM_EMAIL = (
+    os.environ.get('DEFAULT_FROM_EMAIL', '').strip()
+    or (f'Omindri <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'Omindri <no-reply@omindri.com>')
+)
 EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', '15'))
+
+# PayU India Payment Gateway Configuration (via backend/.env)
+PAYU_MERCHANT_KEY = os.environ.get('PAYU_MERCHANT_KEY', '').strip()
+PAYU_MERCHANT_SALT = os.environ.get('PAYU_MERCHANT_SALT', '').strip()
+PAYU_MODE = os.environ.get('PAYU_MODE', 'live' if IS_PRODUCTION else 'test').strip().lower()
+PAYU_BASE_URL = (
+    os.environ.get('PAYU_BASE_URL', '').strip()
+    or (
+        'https://secure.payu.in/_payment'
+        if PAYU_MODE in ('live', 'prod', 'production')
+        else 'https://test.payu.in/_payment'
+    )
+)
+PAYU_CALLBACK_BASE_URL = os.environ.get('PAYU_CALLBACK_BASE_URL', '').strip().rstrip('/')
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
