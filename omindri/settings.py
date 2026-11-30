@@ -224,15 +224,17 @@ DEFAULT_FROM_EMAIL = (
 EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', '15'))
 
 # PayU India Payment Gateway Configuration (via backend/.env)
+# Defaults to Live production gateway (https://secure.payu.in/_payment).
+# Set PAYU_MODE=test explicitly only when using PayU sandbox credentials.
 PAYU_MERCHANT_KEY = os.environ.get('PAYU_MERCHANT_KEY', '').strip()
 PAYU_MERCHANT_SALT = os.environ.get('PAYU_MERCHANT_SALT', '').strip()
-PAYU_MODE = os.environ.get('PAYU_MODE', 'live' if IS_PRODUCTION else 'test').strip().lower()
+PAYU_MODE = os.environ.get('PAYU_MODE', 'live').strip().lower()
 PAYU_BASE_URL = (
     os.environ.get('PAYU_BASE_URL', '').strip()
     or (
-        'https://secure.payu.in/_payment'
-        if PAYU_MODE in ('live', 'prod', 'production')
-        else 'https://test.payu.in/_payment'
+        'https://test.payu.in/_payment'
+        if PAYU_MODE in ('test', 'sandbox', 'uat')
+        else 'https://secure.payu.in/_payment'
     )
 )
 PAYU_CALLBACK_BASE_URL = os.environ.get('PAYU_CALLBACK_BASE_URL', '').strip().rstrip('/')

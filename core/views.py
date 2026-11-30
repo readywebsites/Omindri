@@ -1729,7 +1729,7 @@ def store_orders_view(request):
             # Cart stays intact until PayU confirms payment in /api/payu/success/
             payu_key = getattr(settings, 'PAYU_MERCHANT_KEY', '').strip()
             payu_salt = getattr(settings, 'PAYU_MERCHANT_SALT', '').strip()
-            payu_url = getattr(settings, 'PAYU_BASE_URL', 'https://test.payu.in/_payment').strip()
+            payu_url = getattr(settings, 'PAYU_BASE_URL', 'https://secure.payu.in/_payment').strip()
 
             txnid = f"OMN{order.id}T{int(time.time())}"[:25]
             amount_str = f"{total_price:.2f}"
