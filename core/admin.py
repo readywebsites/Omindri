@@ -1,8 +1,8 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django import forms
 from django.db import models
 from django.http import HttpResponseRedirect
-from django.urls import reverse
+from django.urls import path, reverse
 from django.utils.html import format_html, mark_safe
 from django.utils.translation import gettext_lazy as _
 
@@ -11,6 +11,17 @@ from .models import (
     ProductRating, ProductReview, CustomerReview, UserAccount, CartItem,
     WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
     ContactMessage, Blog
+)
+from .shiprocket import (
+    ShiprocketError,
+    assign_awb,
+    cancel_shiprocket_order,
+    create_shiprocket_order,
+    fetch_tracking,
+    generate_invoice,
+    generate_label,
+    is_shiprocket_configured,
+    request_pickup,
 )
 from .admin_widgets import (
     SimpleCategorySubcategoryWidget,
@@ -864,20 +875,262 @@ class OrderAdminForm(forms.ModelForm):
             self.fields['payment_status'].choices = [(current, current.replace('_', ' ').title())] + list(
                 self.fields['payment_status'].choices
             )
+        # Keep parcel & shipping numeric fields optional so partial updates still save cleanly
+        for opt_field in ('shipping_fee', 'package_weight', 'package_length', 'package_breadth', 'package_height'):
+            if opt_field in self.fields:
+                self.fields[opt_field].required = False
+
+    def clean(self):
+        cleaned = super().clean()
+        defaults = {
+            'shipping_fee': getattr(self.instance, 'shipping_fee', 0) or 0,
+            'package_weight': getattr(self.instance, 'package_weight', 0.3) or 0.3,
+            'package_length': getattr(self.instance, 'package_length', 15) or 15,
+            'package_breadth': getattr(self.instance, 'package_breadth', 12) or 12,
+            'package_height': getattr(self.instance, 'package_height', 6) or 6,
+        }
+        for key, fallback in defaults.items():
+            if key in self.fields and cleaned.get(key) is None:
+                cleaned[key] = fallback
+        return cleaned
 
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
     form = OrderAdminForm
-    list_display = ['id', 'name', 'email', 'number', 'method', 'total_price', 'payment_status', 'placed_on']
+    list_display = [
+        'id', 'name', 'email', 'number', 'method', 'total_price',
+        'payment_status', 'shiprocket_badge', 'placed_on',
+    ]
     list_display_links = ['id', 'name']
     list_editable = ['payment_status']
-    list_filter = ['payment_status', 'method', 'placed_on']
-    search_fields = ['id', 'name', 'number', 'email', 'address']
+    list_filter = ['payment_status', 'method', 'shiprocket_status', 'placed_on']
+    search_fields = [
+        'id', 'name', 'number', 'email', 'address',
+        'shipping_pincode', 'shipping_city',
+        'shiprocket_order_id', 'shiprocket_shipment_id', 'shiprocket_awb_code',
+    ]
+    readonly_fields = ['placed_on', 'shiprocket_actions_panel', 'shiprocket_synced_at']
     inlines = [OrderItemInline]
+    actions = [
+        'action_sync_to_shiprocket',
+        'action_assign_shiprocket_awb',
+        'action_request_shiprocket_pickup',
+        'action_generate_shiprocket_label',
+        'action_generate_shiprocket_invoice',
+        'action_refresh_shiprocket_tracking',
+        'action_cancel_shiprocket_order',
+    ]
+
+    fieldsets = (
+        ('1. Order & Customer Information', {
+            'fields': (
+                ('user_id', 'placed_on'),
+                ('name', 'number', 'email'),
+                ('method', 'payment_status'),
+                ('total_products', 'total_price', 'shipping_fee'),
+                'address',
+            ),
+        }),
+        ('2. Structured Shipping Address & Parcel Specs', {
+            'description': 'Used when creating shipments in Shiprocket. Edit weight/dimensions before pushing if needed.',
+            'fields': (
+                ('shipping_address_line1', 'shipping_address_line2'),
+                ('shipping_city', 'shipping_state', 'shipping_pincode', 'shipping_country'),
+                ('package_weight', 'package_length', 'package_breadth', 'package_height'),
+            ),
+        }),
+        ('3. Shiprocket Shipping & Live Tracking', {
+            'fields': (
+                'shiprocket_actions_panel',
+                ('shiprocket_order_id', 'shiprocket_channel_order_id', 'shiprocket_shipment_id'),
+                ('shiprocket_awb_code', 'shiprocket_courier_name', 'shiprocket_courier_id'),
+                ('shiprocket_status', 'shiprocket_etd', 'shiprocket_pickup_scheduled_date'),
+                ('shiprocket_tracking_url', 'shiprocket_label_url', 'shiprocket_invoice_url'),
+                'shiprocket_last_error',
+                'shiprocket_synced_at',
+            ),
+        }),
+    )
 
     def get_changelist_form(self, request, **kwargs):
         return OrderAdminForm
+
+    def get_urls(self):
+        urls = super().get_urls()
+        custom_urls = [
+            path(
+                '<int:order_id>/shiprocket/<str:sr_action>/',
+                self.admin_site.admin_view(self.process_shiprocket_action_view),
+                name='core_order_shiprocket_action',
+            ),
+        ]
+        return custom_urls + urls
+
+    def process_shiprocket_action_view(self, request, order_id, sr_action):
+        order = Order.objects.filter(pk=order_id).first()
+        if not order:
+            self.message_user(request, f"Order #{order_id} not found.", level=messages.ERROR)
+            return HttpResponseRedirect(reverse('admin:core_order_changelist'))
+
+        change_url = reverse('admin:core_order_change', args=[order.pk])
+        try:
+            if sr_action == 'sync':
+                res = create_shiprocket_order(order)
+                if res.get('already_synced'):
+                    self.message_user(request, f"Order #{order.id} is already synced (SR Order #{res['shiprocket_order_id']}).", level=messages.INFO)
+                else:
+                    self.message_user(request, f"Order #{order.id} pushed to Shiprocket (SR Order #{res['shiprocket_order_id']}, Shipment #{res['shipment_id']}).", level=messages.SUCCESS)
+            elif sr_action == 'assign_awb':
+                res = assign_awb(order)
+                self.message_user(request, f"AWB {res['awb_code']} assigned via {res['courier_name'] or 'Courier'}.", level=messages.SUCCESS)
+            elif sr_action == 'pickup':
+                res = request_pickup(order)
+                self.message_user(request, f"Pickup requested ({res['pickup_scheduled_date']}).", level=messages.SUCCESS)
+            elif sr_action == 'label':
+                res = generate_label(order)
+                self.message_user(request, f"Shipping label generated: {res['label_url']}", level=messages.SUCCESS)
+            elif sr_action == 'invoice':
+                res = generate_invoice(order)
+                self.message_user(request, f"Invoice PDF generated: {res['invoice_url']}", level=messages.SUCCESS)
+            elif sr_action == 'track':
+                res = fetch_tracking(order)
+                self.message_user(request, f"Live tracking refreshed. Status: {res.get('shiprocket_status') or 'Updated'}.", level=messages.SUCCESS)
+            elif sr_action == 'cancel':
+                cancel_shiprocket_order(order)
+                self.message_user(request, f"Order #{order.id} cancelled on Shiprocket.", level=messages.WARNING)
+            else:
+                self.message_user(request, f"Unknown Shiprocket action: {sr_action}", level=messages.ERROR)
+        except ShiprocketError as err:
+            self.message_user(request, f"Shiprocket error: {err}", level=messages.ERROR)
+        except Exception as err:
+            self.message_user(request, f"Unexpected Shiprocket error: {err}", level=messages.ERROR)
+
+        return HttpResponseRedirect(change_url)
+
+    @admin.display(description='Shiprocket')
+    def shiprocket_badge(self, obj):
+        if obj.shiprocket_awb_code:
+            label = obj.shiprocket_status or 'AWB Assigned'
+            courier = f" • {obj.shiprocket_courier_name}" if obj.shiprocket_courier_name else ''
+            return format_html(
+                '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;">'
+                'AWB: {}</span><div style="font-size:10px;color:#475569;margin-top:2px;">{}{}</div>',
+                obj.shiprocket_awb_code, label, courier,
+            )
+        if obj.shiprocket_order_id:
+            return format_html(
+                '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;">'
+                'SR #{}</span><div style="font-size:10px;color:#475569;margin-top:2px;">{}</div>',
+                obj.shiprocket_order_id, obj.shiprocket_status or 'Synced (No AWB)',
+            )
+        if obj.shiprocket_last_error:
+            return format_html(
+                '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;" title="{}">Sync Error</span>',
+                obj.shiprocket_last_error[:180],
+            )
+        return mark_safe(
+            '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#f8fafc;color:#64748b;border:1px solid #e2e8f0;">Not Synced</span>'
+        )
+
+    @admin.display(description='Shiprocket Actions')
+    def shiprocket_actions_panel(self, obj):
+        if not obj or not obj.pk:
+            return 'Save the order first to manage Shiprocket shipments.'
+
+        configured = is_shiprocket_configured()
+        notice_html = ''
+        if not configured:
+            notice_html = (
+                '<div style="margin-bottom:10px;padding:8px 12px;border-radius:6px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;">'
+                '<strong>Shiprocket credentials not configured yet.</strong> Add <code>SHIPROCKET_EMAIL</code>, '
+                '<code>SHIPROCKET_PASSWORD</code>, and <code>SHIPROCKET_PICKUP_LOCATION</code> in <code>backend/.env</code> and restart Django.'
+                '</div>'
+            )
+
+        btn_style = (
+            'display:inline-block;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:600;'
+            'text-decoration:none;margin-right:8px;margin-bottom:6px;border:1px solid #cbd5e1;background:#ffffff;color:#1e293b;'
+        )
+        primary_style = (
+            'display:inline-block;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:600;'
+            'text-decoration:none;margin-right:8px;margin-bottom:6px;border:1px solid #417690;background:#417690;color:#ffffff;'
+        )
+        danger_style = (
+            'display:inline-block;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:600;'
+            'text-decoration:none;margin-right:8px;margin-bottom:6px;border:1px solid #dc2626;background:#fef2f2;color:#b91c1c;'
+        )
+
+        def action_url(act):
+            return reverse('admin:core_order_shiprocket_action', args=[obj.pk, act])
+
+        buttons = []
+        if not obj.shiprocket_order_id:
+            buttons.append(format_html('<a href="{}" style="{}">1. Push Order to Shiprocket</a>', action_url('sync'), primary_style))
+        else:
+            if not obj.shiprocket_awb_code:
+                buttons.append(format_html('<a href="{}" style="{}">2. Assign Best Courier AWB</a>', action_url('assign_awb'), primary_style))
+            buttons.append(format_html('<a href="{}" style="{}">Request Pickup</a>', action_url('pickup'), btn_style))
+            buttons.append(format_html('<a href="{}" style="{}">Generate Label PDF</a>', action_url('label'), btn_style))
+            buttons.append(format_html('<a href="{}" style="{}">Generate Invoice PDF</a>', action_url('invoice'), btn_style))
+            buttons.append(format_html('<a href="{}" style="{}">Refresh Live Tracking</a>', action_url('track'), btn_style))
+            if obj.shiprocket_label_url:
+                buttons.append(format_html('<a href="{}" target="_blank" rel="noopener" style="{}">Download Label ↗</a>', obj.shiprocket_label_url, btn_style))
+            if obj.shiprocket_invoice_url:
+                buttons.append(format_html('<a href="{}" target="_blank" rel="noopener" style="{}">Download Invoice ↗</a>', obj.shiprocket_invoice_url, btn_style))
+            track_url = obj.shiprocket_tracking_url or (f"https://shiprocket.co/tracking/{obj.shiprocket_awb_code}" if obj.shiprocket_awb_code else '')
+            if track_url:
+                buttons.append(format_html('<a href="{}" target="_blank" rel="noopener" style="{}">Open Courier Tracking ↗</a>', track_url, btn_style))
+            if (obj.shiprocket_status or '').upper() != 'CANCELED':
+                buttons.append(format_html('<a href="{}" style="{}">Cancel on Shiprocket</a>', action_url('cancel'), danger_style))
+
+        return format_html(
+            '{}<div style="display:flex;flex-wrap:wrap;align-items:center;">{}</div>',
+            mark_safe(notice_html),
+            mark_safe(''.join(buttons)),
+        )
+
+    def _run_bulk_shiprocket_action(self, request, queryset, fn, verb):
+        ok = 0
+        errors = []
+        for order in queryset:
+            try:
+                fn(order)
+                ok += 1
+            except Exception as err:
+                errors.append(f"Order #{order.id}: {err}")
+        if ok:
+            self.message_user(request, f"Successfully {verb} {ok} order(s) on Shiprocket.", level=messages.SUCCESS)
+        for err_msg in errors[:5]:
+            self.message_user(request, err_msg, level=messages.ERROR)
+
+    @admin.action(description='Shiprocket: 1. Push selected orders to Shiprocket')
+    def action_sync_to_shiprocket(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, create_shiprocket_order, 'synced')
+
+    @admin.action(description='Shiprocket: 2. Assign AWB (Auto-select best courier)')
+    def action_assign_shiprocket_awb(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, assign_awb, 'assigned AWB for')
+
+    @admin.action(description='Shiprocket: 3. Request courier pickup')
+    def action_request_shiprocket_pickup(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, request_pickup, 'scheduled pickup for')
+
+    @admin.action(description='Shiprocket: Generate shipping label PDF')
+    def action_generate_shiprocket_label(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, generate_label, 'generated label for')
+
+    @admin.action(description='Shiprocket: Generate invoice PDF')
+    def action_generate_shiprocket_invoice(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, generate_invoice, 'generated invoice for')
+
+    @admin.action(description='Shiprocket: Refresh live tracking status')
+    def action_refresh_shiprocket_tracking(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, fetch_tracking, 'refreshed tracking for')
+
+    @admin.action(description='Shiprocket: Cancel selected shipments/orders')
+    def action_cancel_shiprocket_order(self, request, queryset):
+        self._run_bulk_shiprocket_action(request, queryset, cancel_shiprocket_order, 'cancelled')
 
 
 @admin.register(UserAccount)

@@ -24,6 +24,15 @@ from .models import (
     CartItem, WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
     ContactMessage, Blog
 )
+from .shiprocket import (
+    ShiprocketError,
+    check_serviceability,
+    fetch_tracking,
+    get_shiprocket_config_status,
+    is_shiprocket_configured,
+    process_shiprocket_webhook,
+    safe_sync_order_to_shiprocket,
+)
 
 # --------------------------------------------------------------------------
 # Helper functions
@@ -1565,6 +1574,9 @@ def _process_payu_callback_payload(request, payload, is_webhook=False):
             user_id=order.user_id,
         )
 
+        # Auto-sync verified prepaid order to Shiprocket (non-blocking / safe)
+        safe_sync_order_to_shiprocket(order)
+
         if is_webhook:
             return JsonResponse({
                 'success': True,
@@ -1612,6 +1624,64 @@ def payu_failure_view(request):
 def payu_webhook_view(request):
     payload = parse_request_data(request)
     return _process_payu_callback_payload(request, payload, is_webhook=True)
+
+
+# --------------------------------------------------------------------------
+# 8B. SHIPROCKET SHIPPING & TRACKING API VIEWS
+# --------------------------------------------------------------------------
+@csrf_exempt
+def shiprocket_status_view(request):
+    return JsonResponse({
+        'success': True,
+        'shiprocket': get_shiprocket_config_status(),
+    })
+
+
+@csrf_exempt
+def shiprocket_serviceability_view(request):
+    try:
+        data = parse_request_data(request)
+        pincode = (
+            data.get('pincode')
+            or data.get('delivery_postcode')
+            or request.GET.get('pincode')
+            or request.GET.get('delivery_postcode')
+            or ''
+        )
+        cod_raw = data.get('cod') if 'cod' in data else request.GET.get('cod', '1')
+        cod = str(cod_raw).strip().lower() not in ('0', 'false', 'no', 'prepaid')
+        weight_raw = data.get('weight') or request.GET.get('weight')
+        weight = None
+        if weight_raw is not None and str(weight_raw).strip() != '':
+            try:
+                weight = float(weight_raw)
+            except (TypeError, ValueError):
+                weight = None
+
+        result = check_serviceability(delivery_pincode=pincode, weight=weight, cod=cod)
+        return JsonResponse({'success': True, **result})
+    except ShiprocketError as err:
+        return JsonResponse({'success': False, 'error': str(err)}, status=400)
+    except Exception as err:
+        return JsonResponse({'success': False, 'error': str(err)}, status=500)
+
+
+@csrf_exempt
+def shiprocket_webhook_view(request):
+    if request.method == 'GET':
+        return JsonResponse({'success': True, 'message': 'Omindri Shiprocket webhook endpoint is active.'})
+    try:
+        payload = parse_request_data(request)
+        order, updated, status_code, message = process_shiprocket_webhook(payload, headers=request.headers)
+        return JsonResponse({
+            'success': status_code < 400,
+            'updated': updated,
+            'order_id': order.id if order else None,
+            'message': message,
+        }, status=status_code)
+    except Exception as err:
+        logging.getLogger(__name__).exception('Shiprocket webhook processing failed')
+        return JsonResponse({'success': False, 'error': str(err)}, status=500)
 
 
 @csrf_exempt
@@ -1690,6 +1760,28 @@ def store_orders_view(request):
             total_price = (subtotal + shipping).quantize(Decimal('0.01'))
             total_products_str = ', '.join(prod_names)
 
+            # Structured shipping address fields for Shiprocket
+            flat_no = (data.get('flat_no') or data.get('flat_house_no') or '').strip()
+            street = (data.get('street') or data.get('street_society') or '').strip()
+            locality = (data.get('locality') or '').strip()
+            addr_line1 = (data.get('shipping_address_line1') or '').strip()
+            if not addr_line1:
+                addr_line1 = ', '.join(p for p in (flat_no, street) if p) or address[:190]
+            addr_line2 = (data.get('shipping_address_line2') or locality or '').strip()
+            ship_city = (data.get('shipping_city') or data.get('city') or '').strip()
+            ship_state = (data.get('shipping_state') or data.get('state') or '').strip()
+            ship_pincode = re.sub(r'\D', '', str(data.get('shipping_pincode') or data.get('pincode') or ''))[:6]
+            if not ship_pincode:
+                pin_match = re.search(r'\b(\d{6})\b', address)
+                if pin_match:
+                    ship_pincode = pin_match.group(1)
+            ship_country = (data.get('shipping_country') or data.get('country') or 'India').strip() or 'India'
+
+            default_wt = Decimal(str(getattr(settings, 'SHIPROCKET_DEFAULT_WEIGHT_KG', 0.3) or 0.3))
+            default_len = Decimal(str(getattr(settings, 'SHIPROCKET_DEFAULT_LENGTH_CM', 15) or 15))
+            default_brd = Decimal(str(getattr(settings, 'SHIPROCKET_DEFAULT_BREADTH_CM', 12) or 12))
+            default_hgt = Decimal(str(getattr(settings, 'SHIPROCKET_DEFAULT_HEIGHT_CM', 6) or 6))
+
             order = Order.objects.create(
                 user_id=user_id,
                 name=name,
@@ -1700,6 +1792,17 @@ def store_orders_view(request):
                 total_products=total_products_str,
                 total_price=total_price,
                 payment_status='pending',
+                shipping_address_line1=addr_line1[:255],
+                shipping_address_line2=addr_line2[:255],
+                shipping_city=ship_city[:100],
+                shipping_state=ship_state[:100],
+                shipping_pincode=ship_pincode[:20],
+                shipping_country=ship_country[:100],
+                shipping_fee=shipping,
+                package_weight=default_wt,
+                package_length=default_len,
+                package_breadth=default_brd,
+                package_height=default_hgt,
             )
 
             for line in order_lines:
@@ -1713,15 +1816,17 @@ def store_orders_view(request):
                     product_image=line['product_image'],
                 )
 
-            # Cash on Delivery: confirm order creation and clear cart immediately
+            # Cash on Delivery: confirm order creation, clear cart, and auto-sync to Shiprocket
             if is_cod:
                 _clear_order_cart(request, user=user, email=email, user_id=user_id)
+                safe_sync_order_to_shiprocket(order)
                 return JsonResponse({
                     'success': True,
                     'order_id': order.id,
                     'method': 'cash on delivery',
                     'total_price': float(total_price),
                     'cart_cleared': True,
+                    'shipping': order.get_shipping_summary(),
                     'message': 'Order placed successfully! Cash on delivery selected.'
                 }, status=201)
 
@@ -1812,6 +1917,7 @@ def store_orders_view(request):
                     'image_url': f"uploaded_img/{it.product_image}" if it.product_image else '',
                 } for it in o.items.all()]
 
+                shipping_info = o.get_shipping_summary()
                 orders_data.append({
                     'id': o.id,
                     'user_id': o.user_id,
@@ -1826,6 +1932,12 @@ def store_orders_view(request):
                     'order_status_label': o.get_order_status_label(),
                     'payment_status': o.payment_status,
                     'placed_on': o.placed_on.strftime('%Y-%m-%d %H:%M:%S'),
+                    'awb_code': shipping_info['awb_code'],
+                    'courier_name': shipping_info['courier_name'],
+                    'tracking_url': shipping_info['tracking_url'],
+                    'shiprocket_status': shipping_info['shiprocket_status'],
+                    'etd': shipping_info['etd'],
+                    'shipping': shipping_info,
                     'items': items,
                 })
 
@@ -1897,22 +2009,37 @@ def store_orders_view(request):
                 ).delete()
             return JsonResponse({'success': True})
 
-        # 6. TRACK ORDER
+        # 6. TRACK ORDER (supports Order ID, OMN-<id>, or Shiprocket AWB code)
         if action == 'track_order':
             track_id = (data.get('order_id') or request.GET.get('order_id') or '').strip()
             phone = (data.get('phone') or request.GET.get('phone') or '').strip()
+            force_refresh = str(data.get('refresh') or request.GET.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
 
             if not track_id:
-                return JsonResponse({'success': False, 'error': 'Order ID is required'}, status=400)
+                return JsonResponse({'success': False, 'error': 'Order ID or AWB number is required'}, status=400)
 
-            numeric_id = ''.join(filter(str.isdigit, track_id)) or track_id
-            order_filter = Q(id=numeric_id) if numeric_id.isdigit() else Q(id=0)
+            order_filter = Q(shiprocket_awb_code__iexact=track_id) | Q(shiprocket_channel_order_id__iexact=track_id)
+            numeric_id = ''.join(filter(str.isdigit, track_id))
+            if numeric_id.isdigit():
+                order_filter |= Q(id=int(numeric_id))
             if phone:
                 order_filter &= Q(number__icontains=phone)
 
             order = Order.objects.filter(order_filter).prefetch_related('items').first()
             if not order:
-                return JsonResponse({'success': False, 'error': 'Order not found. Please check Order ID.'}, status=404)
+                return JsonResponse({'success': False, 'error': 'Order not found. Please check your Order ID or AWB number.'}, status=404)
+
+            # Refresh live tracking from Shiprocket when configured (throttled to every 5 min unless forced)
+            if is_shiprocket_configured() and (order.shiprocket_awb_code or order.shiprocket_shipment_id):
+                stale = (
+                    not order.shiprocket_synced_at
+                    or (timezone.now() - order.shiprocket_synced_at).total_seconds() > 300
+                )
+                if force_refresh or stale:
+                    try:
+                        fetch_tracking(order)
+                    except Exception:
+                        pass
 
             items = [{
                 'product_name': it.product_name,
@@ -1921,6 +2048,8 @@ def store_orders_view(request):
                 'variant_text': it.variant_text,
                 'image_url': f"uploaded_img/{it.product_image}" if it.product_image else '',
             } for it in order.items.all()]
+
+            shipping_info = order.get_shipping_summary()
 
             return JsonResponse({
                 'success': True,
@@ -1934,6 +2063,13 @@ def store_orders_view(request):
                     'method': order.method,
                     'total_price': float(order.total_price),
                     'address': order.address,
+                    'awb_code': shipping_info['awb_code'],
+                    'courier_name': shipping_info['courier_name'],
+                    'tracking_url': shipping_info['tracking_url'],
+                    'shiprocket_status': shipping_info['shiprocket_status'],
+                    'etd': shipping_info['etd'],
+                    'tracking_events': shipping_info['tracking_events'],
+                    'shipping': shipping_info,
                     'items': items,
                 }
             })

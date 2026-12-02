@@ -830,3 +830,250 @@ class OrderStatusAdminAndDashboardTests(TestCase):
         tracked = track_resp.json()['order']
         self.assertEqual(tracked['order_status'], 'out_for_delivery')
         self.assertEqual(tracked['order_status_label'], 'Out for Delivery')
+
+
+class ShiprocketIntegrationTests(TestCase):
+    def setUp(self):
+        from .shiprocket import clear_token_cache
+        clear_token_cache()
+
+        self.admin_user = User.objects.create_superuser(
+            username='sradmin',
+            email='sradmin@omindri.com',
+            password='testpassword123',
+        )
+        self.product = Product.objects.create(
+            productname='Original 7 Mukhi Rudraksha',
+            hsn_code='7117',
+            status='active',
+        )
+        ProductVariant.objects.create(
+            product=self.product,
+            weight_unit='Nepal',
+            mrp='1500.00',
+            saleprice='1100.00',
+            quantity=10,
+        )
+        self.customer = UserAccount.objects.create(
+            name='Aarav Mishra',
+            email='aarav@example.com',
+            is_email_verified=True,
+        )
+
+    def _login_customer(self, client):
+        sess = client.session
+        sess['user_id'] = self.customer.id
+        sess['user_email'] = self.customer.email
+        sess.save()
+
+    @override_settings(SHIPROCKET_EMAIL='', SHIPROCKET_PASSWORD='')
+    def test_status_and_serviceability_fallback_when_unconfigured(self):
+        status_resp = self.client.get('/api/shiprocket/status/')
+        self.assertEqual(status_resp.status_code, 200)
+        sr_status = status_resp.json()['shiprocket']
+        self.assertFalse(sr_status['configured'])
+        self.assertIn('SHIPROCKET_EMAIL', sr_status['missing_fields'])
+
+        svc_resp = self.client.get('/api/shiprocket/serviceability/?pincode=243601&cod=1')
+        self.assertEqual(svc_resp.status_code, 200)
+        svc = svc_resp.json()
+        self.assertTrue(svc['success'])
+        self.assertFalse(svc['configured'])
+        self.assertTrue(svc['serviceable'])
+
+        # Invalid pincode returns 400
+        bad_resp = self.client.get('/api/shiprocket/serviceability/?pincode=123')
+        self.assertEqual(bad_resp.status_code, 400)
+
+    @override_settings(
+        SHIPROCKET_EMAIL='api@omindri.com',
+        SHIPROCKET_PASSWORD='secret-api-password',
+        SHIPROCKET_PICKUP_LOCATION='Primary',
+        SHIPROCKET_PICKUP_PINCODE='243601',
+        SHIPROCKET_AUTO_SYNC=True,
+        SHIPROCKET_AUTO_ASSIGN_AWB=False,
+    )
+    def test_cod_order_auto_syncs_to_shiprocket_and_stores_structured_address(self):
+        from unittest.mock import patch
+
+        def fake_http_json(method, url, payload=None, headers=None, timeout=None):
+            if url.endswith('/auth/login'):
+                return 200, {'token': 'mock-sr-jwt-token'}
+            if url.endswith('/orders/create/adhoc'):
+                self.assertEqual(payload['payment_method'], 'COD')
+                self.assertEqual(payload['billing_pincode'], '110001')
+                self.assertEqual(payload['billing_city'], 'New Delhi')
+                self.assertEqual(payload['pickup_location'], 'Primary')
+                return 200, {
+                    'order_id': 9876543,
+                    'shipment_id': 5432109,
+                    'status': 'NEW',
+                }
+            raise AssertionError(f'Unexpected Shiprocket call: {method} {url}')
+
+        client = self.client_class()
+        self._login_customer(client)
+        client.post('/api/store_cart.php', {'action': 'add', 'pid': self.product.pk, 'quantity': 1}, content_type='application/json')
+
+        with patch('core.shiprocket._http_json', side_effect=fake_http_json):
+            resp = client.post(
+                '/api/store_orders.php',
+                {
+                    'action': 'place_order',
+                    'name': 'Aarav Mishra',
+                    'number': '9876543210',
+                    'email': self.customer.email,
+                    'method': 'cash on delivery',
+                    'address': 'Flat 4B, Connaught Place, New Delhi, Delhi - 110001',
+                    'flat_no': 'Flat 4B',
+                    'street': 'Connaught Place',
+                    'locality': 'Central Delhi',
+                    'city': 'New Delhi',
+                    'state': 'Delhi',
+                    'pincode': '110001',
+                },
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()
+        self.assertTrue(data['success'])
+        self.assertTrue(data['shipping']['synced'])
+        self.assertEqual(data['shipping']['shiprocket_order_id'], '9876543')
+        self.assertEqual(data['shipping']['shipment_id'], '5432109')
+
+        order = Order.objects.get(pk=data['order_id'])
+        self.assertEqual(order.shipping_pincode, '110001')
+        self.assertEqual(order.shipping_city, 'New Delhi')
+        self.assertEqual(order.shiprocket_order_id, '9876543')
+        self.assertEqual(order.shiprocket_shipment_id, '5432109')
+
+    @override_settings(SHIPROCKET_WEBHOOK_TOKEN='super-secret-wh-token')
+    def test_shiprocket_webhook_verifies_token_updates_order_and_enables_awb_tracking(self):
+        order = Order.objects.create(
+            user_id=str(self.customer.id),
+            name=self.customer.name,
+            number='9876543210',
+            email=self.customer.email,
+            method='cash on delivery',
+            address='Flat 4B, New Delhi - 110001',
+            shipping_pincode='110001',
+            total_products='7 Mukhi Rudraksha (1)',
+            total_price='1100.00',
+            payment_status='confirmed',
+            shiprocket_order_id='777111',
+            shiprocket_channel_order_id='OMN-501',
+            shiprocket_shipment_id='888222',
+        )
+
+        # 1. Missing/invalid x-api-key rejected with 403
+        bad_resp = self.client.post(
+            '/api/shiprocket/webhook/',
+            {'order_id': 'OMN-501', 'awb': 'AWB99887766', 'current_status': 'IN TRANSIT'},
+            content_type='application/json',
+            HTTP_X_API_KEY='wrong-token',
+        )
+        self.assertEqual(bad_resp.status_code, 403)
+
+        # 2. Valid x-api-key updates order status, AWB, courier, ETD & tracking scans
+        ok_resp = self.client.post(
+            '/api/shiprocket/webhook/',
+            {
+                'order_id': 'OMN-501',
+                'sr_order_id': '777111',
+                'shipment_id': '888222',
+                'awb': 'AWB99887766',
+                'courier_name': 'Delhivery Air',
+                'current_status': 'OUT FOR DELIVERY',
+                'etd': '2026-12-05',
+                'scans': [
+                    {
+                        'date': '2026-12-04 09:30:00',
+                        'status': 'OUT FOR DELIVERY',
+                        'activity': 'Out for delivery at New Delhi Hub',
+                        'location': 'New Delhi',
+                    }
+                ],
+            },
+            content_type='application/json',
+            HTTP_X_API_KEY='super-secret-wh-token',
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertTrue(ok_resp.json()['updated'])
+
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'out_for_delivery')
+        self.assertEqual(order.shiprocket_awb_code, 'AWB99887766')
+        self.assertEqual(order.shiprocket_courier_name, 'Delhivery Air')
+        self.assertEqual(order.shiprocket_etd, '2026-12-05')
+        self.assertEqual(len(order.shiprocket_tracking_data), 1)
+
+        # 3. Customer can track order directly by AWB code!
+        track_resp = self.client.get('/api/store_orders.php?action=track_order&order_id=AWB99887766')
+        self.assertEqual(track_resp.status_code, 200)
+        tracked = track_resp.json()['order']
+        self.assertEqual(tracked['id'], order.id)
+        self.assertEqual(tracked['awb_code'], 'AWB99887766')
+        self.assertEqual(tracked['courier_name'], 'Delhivery Air')
+        self.assertEqual(len(tracked['tracking_events']), 1)
+
+    @override_settings(
+        SHIPROCKET_EMAIL='api@omindri.com',
+        SHIPROCKET_PASSWORD='secret-api-password',
+        SHIPROCKET_PICKUP_LOCATION='Primary',
+    )
+    def test_admin_shiprocket_action_buttons_sync_and_assign_awb(self):
+        from unittest.mock import patch
+
+        order = Order.objects.create(
+            user_id=str(self.customer.id),
+            name=self.customer.name,
+            number='9876543210',
+            email=self.customer.email,
+            method='online payment (PayU #TXN123)',
+            address='22 Temple Marg, Jaipur, Rajasthan - 302001',
+            shipping_city='Jaipur',
+            shipping_state='Rajasthan',
+            shipping_pincode='302001',
+            total_products='7 Mukhi Rudraksha (1)',
+            total_price='1100.00',
+            payment_status='confirmed',
+        )
+
+        def fake_http_json(method, url, payload=None, headers=None, timeout=None):
+            if url.endswith('/auth/login'):
+                return 200, {'token': 'admin-mock-jwt'}
+            if url.endswith('/orders/create/adhoc'):
+                self.assertEqual(payload['payment_method'], 'Prepaid')
+                return 200, {'order_id': 444555, 'shipment_id': 666777, 'status': 'NEW'}
+            if url.endswith('/courier/assign/awb'):
+                return 200, {
+                    'awb_assign_status': 1,
+                    'response': {
+                        'data': {
+                            'awb_code': 'SR1234567890',
+                            'courier_company_id': 10,
+                            'courier_name': 'BlueDart Surface',
+                            'estimated_delivery_date': '2026-12-07',
+                        }
+                    },
+                }
+            raise AssertionError(f'Unexpected call: {method} {url}')
+
+        self.client.force_login(self.admin_user)
+        with patch('core.shiprocket._http_json', side_effect=fake_http_json):
+            sync_url = reverse('admin:core_order_shiprocket_action', args=[order.pk, 'sync'])
+            resp1 = self.client.get(sync_url)
+            self.assertEqual(resp1.status_code, 302)
+
+            awb_url = reverse('admin:core_order_shiprocket_action', args=[order.pk, 'assign_awb'])
+            resp2 = self.client.get(awb_url)
+            self.assertEqual(resp2.status_code, 302)
+
+        order.refresh_from_db()
+        self.assertEqual(order.shiprocket_order_id, '444555')
+        self.assertEqual(order.shiprocket_shipment_id, '666777')
+        self.assertEqual(order.shiprocket_awb_code, 'SR1234567890')
+        self.assertEqual(order.shiprocket_courier_name, 'BlueDart Surface')
+        self.assertEqual(order.payment_status, 'packed')
+

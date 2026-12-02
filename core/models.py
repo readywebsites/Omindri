@@ -383,6 +383,37 @@ class Order(models.Model):
     )
     placed_on = models.DateTimeField(auto_now_add=True)
 
+    # Structured Shipping Address & Parcel Specs (for Shiprocket)
+    shipping_address_line1 = models.CharField(max_length=255, blank=True, default='', verbose_name='Address Line 1')
+    shipping_address_line2 = models.CharField(max_length=255, blank=True, default='', verbose_name='Address Line 2')
+    shipping_city = models.CharField(max_length=100, blank=True, default='', verbose_name='City')
+    shipping_state = models.CharField(max_length=100, blank=True, default='', verbose_name='State')
+    shipping_pincode = models.CharField(max_length=20, blank=True, default='', db_index=True, verbose_name='Pincode')
+    shipping_country = models.CharField(max_length=100, blank=True, default='India', verbose_name='Country')
+    shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00, verbose_name='Shipping Charge (Rs.)')
+
+    package_weight = models.DecimalField(max_digits=6, decimal_places=3, default=0.300, verbose_name='Parcel Weight (kg)')
+    package_length = models.DecimalField(max_digits=6, decimal_places=2, default=15.00, verbose_name='Length (cm)')
+    package_breadth = models.DecimalField(max_digits=6, decimal_places=2, default=12.00, verbose_name='Breadth (cm)')
+    package_height = models.DecimalField(max_digits=6, decimal_places=2, default=6.00, verbose_name='Height (cm)')
+
+    # Shiprocket Shipment & Tracking Metadata
+    shiprocket_order_id = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='Shiprocket Order ID')
+    shiprocket_channel_order_id = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='Channel Order ID')
+    shiprocket_shipment_id = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='Shipment ID')
+    shiprocket_awb_code = models.CharField(max_length=100, blank=True, default='', db_index=True, verbose_name='AWB Tracking Code')
+    shiprocket_courier_id = models.CharField(max_length=50, blank=True, default='', verbose_name='Courier Company ID')
+    shiprocket_courier_name = models.CharField(max_length=150, blank=True, default='', verbose_name='Courier Partner')
+    shiprocket_status = models.CharField(max_length=100, blank=True, default='', verbose_name='Shiprocket Status')
+    shiprocket_tracking_url = models.URLField(max_length=500, blank=True, default='', verbose_name='Live Tracking URL')
+    shiprocket_label_url = models.URLField(max_length=500, blank=True, default='', verbose_name='Shipping Label PDF')
+    shiprocket_invoice_url = models.URLField(max_length=500, blank=True, default='', verbose_name='Invoice PDF')
+    shiprocket_pickup_scheduled_date = models.CharField(max_length=100, blank=True, default='', verbose_name='Pickup Scheduled Date')
+    shiprocket_etd = models.CharField(max_length=100, blank=True, default='', verbose_name='Estimated Delivery (ETD)')
+    shiprocket_tracking_data = models.JSONField(default=list, blank=True, verbose_name='Tracking Scans')
+    shiprocket_last_error = models.TextField(blank=True, default='', verbose_name='Last Shiprocket Error')
+    shiprocket_synced_at = models.DateTimeField(null=True, blank=True, verbose_name='Last Synced At')
+
     class Meta:
         db_table = 'orders'
         ordering = ['-id']
@@ -393,6 +424,32 @@ class Order(models.Model):
         if raw.lower() in choice_map:
             return choice_map[raw.lower()]
         return raw.replace('_', ' ').title()
+
+    def get_shipping_summary(self):
+        return {
+            'provider': 'Shiprocket',
+            'synced': bool(self.shiprocket_order_id),
+            'shiprocket_order_id': self.shiprocket_order_id or '',
+            'channel_order_id': self.shiprocket_channel_order_id or '',
+            'shipment_id': self.shiprocket_shipment_id or '',
+            'awb_code': self.shiprocket_awb_code or '',
+            'courier_name': self.shiprocket_courier_name or '',
+            'shiprocket_status': self.shiprocket_status or '',
+            'tracking_url': self.shiprocket_tracking_url or (
+                f"https://shiprocket.co/tracking/{self.shiprocket_awb_code}"
+                if self.shiprocket_awb_code
+                else ''
+            ),
+            'label_url': self.shiprocket_label_url or '',
+            'invoice_url': self.shiprocket_invoice_url or '',
+            'pickup_scheduled_date': self.shiprocket_pickup_scheduled_date or '',
+            'etd': self.shiprocket_etd or '',
+            'tracking_events': self.shiprocket_tracking_data if isinstance(self.shiprocket_tracking_data, list) else [],
+            'pincode': self.shipping_pincode or '',
+            'city': self.shipping_city or '',
+            'state': self.shipping_state or '',
+            'synced_at': self.shiprocket_synced_at.strftime('%Y-%m-%d %H:%M:%S') if self.shiprocket_synced_at else '',
+        }
 
     def __str__(self):
         return f"Order #{self.id} - {self.name} (Rs. {self.total_price})"

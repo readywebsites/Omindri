@@ -239,4 +239,25 @@ PAYU_BASE_URL = (
 )
 PAYU_CALLBACK_BASE_URL = os.environ.get('PAYU_CALLBACK_BASE_URL', '').strip().rstrip('/')
 
+# Shiprocket Shipping & Logistics Integration (https://app.shiprocket.in)
+# Create a dedicated API User in Shiprocket -> Settings -> API -> Configure.
+SHIPROCKET_BASE_URL = os.environ.get(
+    'SHIPROCKET_BASE_URL',
+    'https://apiv2.shiprocket.in/v1/external',
+).strip().rstrip('/')
+SHIPROCKET_EMAIL = os.environ.get('SHIPROCKET_EMAIL', '').strip()
+SHIPROCKET_PASSWORD = os.environ.get('SHIPROCKET_PASSWORD', '').strip()
+SHIPROCKET_PICKUP_LOCATION = os.environ.get('SHIPROCKET_PICKUP_LOCATION', 'Primary').strip() or 'Primary'
+SHIPROCKET_PICKUP_PINCODE = os.environ.get('SHIPROCKET_PICKUP_PINCODE', '').strip()
+SHIPROCKET_CHANNEL_ID = os.environ.get('SHIPROCKET_CHANNEL_ID', '').strip()
+SHIPROCKET_WEBHOOK_TOKEN = os.environ.get('SHIPROCKET_WEBHOOK_TOKEN', '').strip()
+SHIPROCKET_AUTO_SYNC = os.environ.get('SHIPROCKET_AUTO_SYNC', 'True').strip().lower() in ('1', 'true', 'yes', 'on')
+SHIPROCKET_AUTO_ASSIGN_AWB = os.environ.get('SHIPROCKET_AUTO_ASSIGN_AWB', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
+SHIPROCKET_ORDER_PREFIX = os.environ.get('SHIPROCKET_ORDER_PREFIX', 'OMN-').strip() or 'OMN-'
+SHIPROCKET_TIMEOUT = int(os.environ.get('SHIPROCKET_TIMEOUT', '20'))
+SHIPROCKET_DEFAULT_WEIGHT_KG = float(os.environ.get('SHIPROCKET_DEFAULT_WEIGHT_KG', '0.3'))
+SHIPROCKET_DEFAULT_LENGTH_CM = float(os.environ.get('SHIPROCKET_DEFAULT_LENGTH_CM', '15'))
+SHIPROCKET_DEFAULT_BREADTH_CM = float(os.environ.get('SHIPROCKET_DEFAULT_BREADTH_CM', '12'))
+SHIPROCKET_DEFAULT_HEIGHT_CM = float(os.environ.get('SHIPROCKET_DEFAULT_HEIGHT_CM', '6'))
+
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

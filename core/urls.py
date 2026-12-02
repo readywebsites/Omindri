@@ -48,6 +48,14 @@ urlpatterns = [
     path('payu/webhook/', views.payu_webhook_view, name='payu_webhook'),
     path('payu/webhook', views.payu_webhook_view, name='payu_webhook_noslash'),
 
+    # Shiprocket Shipping & Logistics Integration
+    path('shiprocket/serviceability/', views.shiprocket_serviceability_view, name='shiprocket_serviceability'),
+    path('shiprocket/serviceability', views.shiprocket_serviceability_view, name='shiprocket_serviceability_noslash'),
+    path('shiprocket/webhook/', views.shiprocket_webhook_view, name='shiprocket_webhook'),
+    path('shiprocket/webhook', views.shiprocket_webhook_view, name='shiprocket_webhook_noslash'),
+    path('shiprocket/status/', views.shiprocket_status_view, name='shiprocket_status'),
+    path('shiprocket/status', views.shiprocket_status_view, name='shiprocket_status_noslash'),
+
     # Wishlist
     path('store_wishlist.php', views.store_wishlist_view, name='store_wishlist_php'),
     path('store_wishlist', views.store_wishlist_view, name='store_wishlist'),
