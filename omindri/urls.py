@@ -108,9 +108,34 @@ class ReactIndexView(View):
         return response
 
 
+_ROBOTS_TXT_CONTENT = "\n".join([
+    "User-agent: *",
+    "Allow: /",
+    "Disallow: /admin/",
+    "Disallow: /api/",
+    "Disallow: /cart",
+    "Disallow: /checkout",
+    "Disallow: /account",
+    "Disallow: /profile",
+    "Disallow: /orders",
+    "Disallow: /login",
+    "Disallow: /register",
+    "Disallow: /order-success",
+    "Disallow: /order-complete",
+    "",
+])
+
+
+def robots_txt_view(request):
+    response = HttpResponse(_ROBOTS_TXT_CONTENT, content_type='text/plain; charset=utf-8')
+    response['Cache-Control'] = 'public, max-age=86400'
+    return response
+
+
 serve_react = ReactIndexView.as_view()
 
 urlpatterns = [
+    path('robots.txt', robots_txt_view),
     path('admin/', admin.site.urls),
     path('api/', include('core.urls')),
     path('', include('core.urls')),  # also match without /api/ prefix
