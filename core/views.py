@@ -423,18 +423,222 @@ def test_api_view(request):
     })
 
 
-STORE_BOOTSTRAP_CACHE_KEY = 'omindri:store_bootstrap:v1'
-STORE_CATEGORIES_CACHE_KEY = 'omindri:store_categories:v1'
-STORE_BANNERS_CACHE_KEY = 'omindri:store_banners:v1'
+STORE_BOOTSTRAP_CACHE_KEY = 'omindri:store_bootstrap:v2'
+STORE_HOMEPAGE_INLINE_CACHE_KEY = 'omindri:homepage_inline:v2'
+STORE_CATEGORIES_CACHE_KEY = 'omindri:store_categories:v2'
+STORE_BANNERS_CACHE_KEY = 'omindri:store_banners:v2'
 STORE_CACHE_TTL_SECONDS = 300
 
 
 def invalidate_storefront_cache():
     cache.delete_many([
         STORE_BOOTSTRAP_CACHE_KEY,
+        STORE_HOMEPAGE_INLINE_CACHE_KEY,
         STORE_CATEGORIES_CACHE_KEY,
         STORE_BANNERS_CACHE_KEY,
     ])
+
+
+def get_bootstrap_payload():
+    """Build or return cached storefront bootstrap payload."""
+    cached_payload = cache.get(STORE_BOOTSTRAP_CACHE_KEY)
+    if cached_payload is not None:
+        return cached_payload
+
+    # Categories with subcategories & product counts
+    categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
+    categories_data = [format_category_data(cat) for cat in categories]
+
+    # Banners (Dynamic & Shuffled by Position)
+    desktop_banners = []
+    mobile_banners = []
+    all_banners_list = []
+    all_banners = Banner.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).order_by('position', 'id')
+
+    for b in all_banners:
+        normalized = format_banner_data(b)
+        all_banners_list.append(normalized)
+
+        dev = (b.devicetype or '').lower().strip()
+        if dev == 'mobile' or 'phone' in dev:
+            mobile_banners.append(normalized)
+        elif dev == 'desktop':
+            desktop_banners.append(normalized)
+        else:
+            # 'All' or unset: available for both desktop and mobile
+            desktop_banners.append(normalized)
+            mobile_banners.append(normalized)
+
+    # Ensure desktop & mobile have banners if any exist
+    if not desktop_banners and all_banners_list:
+        desktop_banners = list(all_banners_list)
+    if not mobile_banners and all_banners_list:
+        mobile_banners = list(all_banners_list)
+
+    # Canonical curation IDs matching live reference and homepageCanonical.js
+    canonical_trending_ids = [163, 243, 153, 262, 264, 220, 272, 168, 158, 244]
+    canonical_new_arrivals_ids = [205, 193, 251, 216, 219, 206, 250, 196, 223, 202]
+    canonical_rudraksha_ids = [159, 140, 158, 157, 150, 164, 153, 154, 152, 262]
+    canonical_energy_stone_ids = [266, 223, 192, 217, 249, 211, 244, 225, 243, 204]
+    canonical_popular_ids = [211, 246, 252, 224, 197, 245, 226, 134, 227, 190]
+    canonical_gifting_ids = [195, 200, 205, 204, 199, 209, 272, 270, 207, 202]
+    canonical_frame_ids = [268, 185, 209, 186, 187, 269, 227]
+    canonical_jaap_mala_ids = [173, 263, 180, 182, 197, 142, 171, 145]
+
+    active_products = list(
+        Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled']))
+        .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews')
+    )
+    prod_by_id = {p.id: p for p in active_products}
+    formatted_by_id = {}
+
+    def get_summary(prod):
+        summary = formatted_by_id.get(prod.id)
+        if summary is None:
+            summary = format_product_summary(prod)
+            formatted_by_id[prod.id] = summary
+        return summary
+
+    def get_ordered(ids, limit=10):
+        res = []
+        for i in ids:
+            if i in prod_by_id:
+                res.append(get_summary(prod_by_id[i]))
+        if len(res) < limit:
+            for p in active_products:
+                if p.id not in ids and len(res) < limit:
+                    res.append(get_summary(p))
+        return res[:limit]
+
+    trending_list = get_ordered(canonical_trending_ids, 10)
+    new_arrivals_list = get_ordered(canonical_new_arrivals_ids, 10)
+    rudraksha_list = get_ordered(canonical_rudraksha_ids, 10)
+    energy_stone_list = get_ordered(canonical_energy_stone_ids, 10)
+    popular_list = get_ordered(canonical_popular_ids, 10)
+    gifting_list = get_ordered(canonical_gifting_ids, 10)
+    frames_list = get_ordered(canonical_frame_ids, 7)
+    jaap_mala_list = get_ordered(canonical_jaap_mala_ids, 8)
+
+    curations = {
+        'trending': trending_list,
+        'newArrivals': new_arrivals_list,
+        'rudraksha': rudraksha_list,
+        'energyStones': energy_stone_list,
+        'popular': popular_list,
+        'gifting': gifting_list,
+        'frames': frames_list,
+        'sacredFrames': frames_list,
+        'jaapMala': jaap_mala_list,
+        'bestsellers': popular_list,
+        # Backwards-compatible keys
+        'trending_products': trending_list,
+        'best_sellers': popular_list,
+        'sacred_rudraksha': rudraksha_list,
+        'gemstones': energy_stone_list,
+        'vedic_yantras_idols': frames_list,
+    }
+
+    payload = {
+        'success': True,
+        'data': {
+            'categories': categories_data,
+            'banners': {
+                'desktop': desktop_banners,
+                'mobile': mobile_banners,
+                'all': all_banners_list,
+            },
+            'curations': curations,
+            'store_info': {
+                'name': 'Omindri',
+                'phone': '+91 75992 55633',
+                'email': 'support@omindri.com',
+                'tagline': 'Consecrated Vedic & Sacred Rudraksha',
+            }
+        }
+    }
+    cache.set(STORE_BOOTSTRAP_CACHE_KEY, payload, STORE_CACHE_TTL_SECONDS)
+    return payload
+
+
+def get_homepage_inline_context():
+    """
+    Return a compact, cached dict with:
+      - lcp_desktop_url, lcp_mobile_url (for <link rel="preload" as="image">)
+      - inline_json (slim bootstrap payload for zero-waterfall first paint on '/')
+    """
+    cached = cache.get(STORE_HOMEPAGE_INLINE_CACHE_KEY)
+    if cached is not None:
+        return cached
+
+    full = get_bootstrap_payload()
+    data = full.get('data') or {}
+    all_banners = (data.get('banners') or {}).get('all') or []
+
+    def _slim_banner(b):
+        return {
+            'id': b.get('id'),
+            'image': b.get('image'),
+            'image_url': b.get('image_url'),
+            'title': b.get('title'),
+            'sub_title': b.get('sub_title'),
+            'description': b.get('description'),
+            'tag': b.get('tag'),
+            'ctaText': b.get('ctaText'),
+            'ctaLink': b.get('ctaLink'),
+            'status_label': b.get('status_label'),
+            'status_circle_number': b.get('status_circle_number'),
+            'status_name': b.get('status_name'),
+            'badge2_title': b.get('badge2_title'),
+            'badge2_subtitle': b.get('badge2_subtitle'),
+            'position': b.get('position'),
+        }
+
+    def _slim_product(p):
+        return {
+            'id': p.get('id'),
+            'productname': p.get('productname'),
+            'title': p.get('title'),
+            'category': p.get('category'),
+            'saleprice': p.get('saleprice'),
+            'mrp': p.get('mrp'),
+            'discount': p.get('discount'),
+            'main_image': p.get('main_image'),
+            'image_url': p.get('image_url'),
+            'avg_rating': p.get('avg_rating'),
+            'rating_count': p.get('rating_count'),
+        }
+
+    slim_banners = [_slim_banner(b) for b in all_banners]
+    cur = data.get('curations') or {}
+    slim_data = {
+        'categories': [
+            {'id': c.get('id'), 'name': c.get('name'), 'categoriename': c.get('categoriename')}
+            for c in (data.get('categories') or [])
+        ],
+        'banners': {'all': slim_banners},
+        'curations': {
+            'trending': [_slim_product(p) for p in (cur.get('trending') or [])[:8]],
+            'newArrivals': [_slim_product(p) for p in (cur.get('newArrivals') or [])[:8]],
+            'rudraksha': [_slim_product(p) for p in (cur.get('rudraksha') or [])[:4]],
+            'energyStones': [_slim_product(p) for p in (cur.get('energyStones') or [])[:4]],
+            'jaapMala': [_slim_product(p) for p in (cur.get('jaapMala') or [])[:4]],
+            'frames': [_slim_product(p) for p in (cur.get('frames') or [])[:4]],
+            'gifting': [_slim_product(p) for p in (cur.get('gifting') or [])[:4]],
+        },
+        'store_info': data.get('store_info') or {},
+    }
+
+    first_banner = slim_banners[0] if slim_banners else None
+    lcp_url = (first_banner.get('image_url') or '').lstrip('/') if first_banner else ''
+
+    # Safe JSON for embedding inside <script type="application/json">
+    safe_json = json.dumps(slim_data, separators=(',', ':')).replace('</', '<\\/')
+    ctx = {
+        'lcp_image_url': f'/{lcp_url}' if lcp_url else '',
+        'inline_json': safe_json,
+    }
+    cache.set(STORE_HOMEPAGE_INLINE_CACHE_KEY, ctx, STORE_CACHE_TTL_SECONDS)
+    return ctx
 
 
 # --------------------------------------------------------------------------
@@ -443,124 +647,7 @@ def invalidate_storefront_cache():
 @csrf_exempt
 def bootstrap_view(request):
     try:
-        cached_payload = cache.get(STORE_BOOTSTRAP_CACHE_KEY)
-        if cached_payload is not None:
-            resp = JsonResponse(cached_payload)
-            resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
-            return resp
-
-        # Categories with subcategories & product counts
-        categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
-        categories_data = [format_category_data(cat) for cat in categories]
-
-        # Banners (Dynamic & Shuffled by Position)
-        desktop_banners = []
-        mobile_banners = []
-        all_banners_list = []
-        all_banners = Banner.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).order_by('position', 'id')
-
-        for b in all_banners:
-            normalized = format_banner_data(b)
-            all_banners_list.append(normalized)
-
-            dev = (b.devicetype or '').lower().strip()
-            if dev == 'mobile' or 'phone' in dev:
-                mobile_banners.append(normalized)
-            elif dev == 'desktop':
-                desktop_banners.append(normalized)
-            else:
-                # 'All' or unset: available for both desktop and mobile
-                desktop_banners.append(normalized)
-                mobile_banners.append(normalized)
-
-        # Ensure desktop & mobile have banners if any exist
-        if not desktop_banners and all_banners_list:
-            desktop_banners = list(all_banners_list)
-        if not mobile_banners and all_banners_list:
-            mobile_banners = list(all_banners_list)
-
-        # Canonical curation IDs matching live reference and homepageCanonical.js
-        canonical_trending_ids = [163, 243, 153, 262, 264, 220, 272, 168, 158, 244]
-        canonical_new_arrivals_ids = [205, 193, 251, 216, 219, 206, 250, 196, 223, 202]
-        canonical_rudraksha_ids = [159, 140, 158, 157, 150, 164, 153, 154, 152, 262]
-        canonical_energy_stone_ids = [266, 223, 192, 217, 249, 211, 244, 225, 243, 204]
-        canonical_popular_ids = [211, 246, 252, 224, 197, 245, 226, 134, 227, 190]
-        canonical_gifting_ids = [195, 200, 205, 204, 199, 209, 272, 270, 207, 202]
-        canonical_frame_ids = [268, 185, 209, 186, 187, 269, 227]
-        canonical_jaap_mala_ids = [173, 263, 180, 182, 197, 142, 171, 145]
-
-        active_products = list(
-            Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled']))
-            .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews')
-        )
-        prod_by_id = {p.id: p for p in active_products}
-        formatted_by_id = {}
-
-        def get_summary(prod):
-            summary = formatted_by_id.get(prod.id)
-            if summary is None:
-                summary = format_product_summary(prod)
-                formatted_by_id[prod.id] = summary
-            return summary
-
-        def get_ordered(ids, limit=10):
-            res = []
-            for i in ids:
-                if i in prod_by_id:
-                    res.append(get_summary(prod_by_id[i]))
-            if len(res) < limit:
-                for p in active_products:
-                    if p.id not in ids and len(res) < limit:
-                        res.append(get_summary(p))
-            return res[:limit]
-
-        trending_list = get_ordered(canonical_trending_ids, 10)
-        new_arrivals_list = get_ordered(canonical_new_arrivals_ids, 10)
-        rudraksha_list = get_ordered(canonical_rudraksha_ids, 10)
-        energy_stone_list = get_ordered(canonical_energy_stone_ids, 10)
-        popular_list = get_ordered(canonical_popular_ids, 10)
-        gifting_list = get_ordered(canonical_gifting_ids, 10)
-        frames_list = get_ordered(canonical_frame_ids, 7)
-        jaap_mala_list = get_ordered(canonical_jaap_mala_ids, 8)
-
-        curations = {
-            'trending': trending_list,
-            'newArrivals': new_arrivals_list,
-            'rudraksha': rudraksha_list,
-            'energyStones': energy_stone_list,
-            'popular': popular_list,
-            'gifting': gifting_list,
-            'frames': frames_list,
-            'sacredFrames': frames_list,
-            'jaapMala': jaap_mala_list,
-            'bestsellers': popular_list,
-            # Backwards-compatible keys
-            'trending_products': trending_list,
-            'best_sellers': popular_list,
-            'sacred_rudraksha': rudraksha_list,
-            'gemstones': energy_stone_list,
-            'vedic_yantras_idols': frames_list,
-        }
-
-        payload = {
-            'success': True,
-            'data': {
-                'categories': categories_data,
-                'banners': {
-                    'desktop': desktop_banners,
-                    'mobile': mobile_banners,
-                    'all': all_banners_list,
-                },
-                'curations': curations,
-                'store_info': {
-                    'name': 'Omindri',
-                    'phone': '+91 75992 55633',
-                    'email': 'support@omindri.com',
-                    'tagline': 'Consecrated Vedic & Sacred Rudraksha',
-                }
-            }
-        }
-        cache.set(STORE_BOOTSTRAP_CACHE_KEY, payload, STORE_CACHE_TTL_SECONDS)
+        payload = get_bootstrap_payload()
         resp = JsonResponse(payload)
         resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
         return resp

@@ -1,0 +1,1 @@
+import"./rolldown-runtime-XKyaHtl9.js";import{r as e,t}from"./react-vendor-DXN00yHU.js";e();var n=t();function r({count:e=8}){return(0,n.jsx)(`div`,{className:`grid grid-4`,children:[...Array(e)].map((e,t)=>(0,n.jsx)(`div`,{className:`skeleton skeleton-card`},t))})}export{r as t};
