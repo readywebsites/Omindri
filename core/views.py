@@ -9,6 +9,7 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_email
@@ -422,12 +423,32 @@ def test_api_view(request):
     })
 
 
+STORE_BOOTSTRAP_CACHE_KEY = 'omindri:store_bootstrap:v1'
+STORE_CATEGORIES_CACHE_KEY = 'omindri:store_categories:v1'
+STORE_BANNERS_CACHE_KEY = 'omindri:store_banners:v1'
+STORE_CACHE_TTL_SECONDS = 300
+
+
+def invalidate_storefront_cache():
+    cache.delete_many([
+        STORE_BOOTSTRAP_CACHE_KEY,
+        STORE_CATEGORIES_CACHE_KEY,
+        STORE_BANNERS_CACHE_KEY,
+    ])
+
+
 # --------------------------------------------------------------------------
 # 2. BOOTSTRAP API VIEW
 # --------------------------------------------------------------------------
 @csrf_exempt
 def bootstrap_view(request):
     try:
+        cached_payload = cache.get(STORE_BOOTSTRAP_CACHE_KEY)
+        if cached_payload is not None:
+            resp = JsonResponse(cached_payload)
+            resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+            return resp
+
         # Categories with subcategories & product counts
         categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
         categories_data = [format_category_data(cat) for cat in categories]
@@ -468,18 +489,29 @@ def bootstrap_view(request):
         canonical_frame_ids = [268, 185, 209, 186, 187, 269, 227]
         canonical_jaap_mala_ids = [173, 263, 180, 182, 197, 142, 171, 145]
 
-        active_products = list(Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings'))
+        active_products = list(
+            Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled']))
+            .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews')
+        )
         prod_by_id = {p.id: p for p in active_products}
+        formatted_by_id = {}
+
+        def get_summary(prod):
+            summary = formatted_by_id.get(prod.id)
+            if summary is None:
+                summary = format_product_summary(prod)
+                formatted_by_id[prod.id] = summary
+            return summary
 
         def get_ordered(ids, limit=10):
             res = []
             for i in ids:
                 if i in prod_by_id:
-                    res.append(format_product_summary(prod_by_id[i]))
+                    res.append(get_summary(prod_by_id[i]))
             if len(res) < limit:
                 for p in active_products:
                     if p.id not in ids and len(res) < limit:
-                        res.append(format_product_summary(p))
+                        res.append(get_summary(p))
             return res[:limit]
 
         trending_list = get_ordered(canonical_trending_ids, 10)
@@ -510,7 +542,7 @@ def bootstrap_view(request):
             'vedic_yantras_idols': frames_list,
         }
 
-        return JsonResponse({
+        payload = {
             'success': True,
             'data': {
                 'categories': categories_data,
@@ -527,7 +559,11 @@ def bootstrap_view(request):
                     'tagline': 'Consecrated Vedic & Sacred Rudraksha',
                 }
             }
-        })
+        }
+        cache.set(STORE_BOOTSTRAP_CACHE_KEY, payload, STORE_CACHE_TTL_SECONDS)
+        resp = JsonResponse(payload)
+        resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+        return resp
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
@@ -840,10 +876,20 @@ def store_products_view(request):
 @csrf_exempt
 def store_categories_view(request):
     try:
+        cached_payload = cache.get(STORE_CATEGORIES_CACHE_KEY)
+        if cached_payload is not None:
+            resp = JsonResponse(cached_payload)
+            resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+            return resp
+
         categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('subcategories').order_by('categoriename')
         categories_data = [format_category_data(cat) for cat in categories]
 
-        return JsonResponse({'success': True, 'categories': categories_data})
+        payload = {'success': True, 'categories': categories_data}
+        cache.set(STORE_CATEGORIES_CACHE_KEY, payload, STORE_CACHE_TTL_SECONDS)
+        resp = JsonResponse(payload)
+        resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+        return resp
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
@@ -854,6 +900,12 @@ def store_categories_view(request):
 @csrf_exempt
 def store_banners_view(request):
     try:
+        cached_payload = cache.get(STORE_BANNERS_CACHE_KEY)
+        if cached_payload is not None:
+            resp = JsonResponse(cached_payload)
+            resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+            return resp
+
         desktop_banners = []
         mobile_banners = []
         all_banners_list = []
@@ -877,14 +929,18 @@ def store_banners_view(request):
         if not mobile_banners and all_banners_list:
             mobile_banners = list(all_banners_list)
 
-        return JsonResponse({
+        payload = {
             'success': True,
             'banners': {
                 'desktop': desktop_banners,
                 'mobile': mobile_banners,
                 'all': all_banners_list
             }
-        })
+        }
+        cache.set(STORE_BANNERS_CACHE_KEY, payload, STORE_CACHE_TTL_SECONDS)
+        resp = JsonResponse(payload)
+        resp['Cache-Control'] = 'public, max-age=60, stale-while-revalidate=300'
+        return resp
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
