@@ -17,10 +17,12 @@ from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Q, Min, Max, Avg, Count
+from django.db.models.functions import Coalesce
 from django.core.paginator import Paginator
 
 from .models import (
     Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
+    Material, ProductMaterial, parse_material_sizes,
     ProductRating, ProductReview, CustomerReview, UserAccount, EmailOTP,
     CartItem, WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
     ContactMessage, Blog
@@ -190,16 +192,37 @@ def _save_customer_review(request, data):
     }, status=201)
 
 
+def _get_product_default_pricing(product):
+    """
+    Return (saleprice, mrp, discount, weight_unit) for a product.
+    Prefers ProductMaterial pricing if materials are configured, otherwise ProductVariant.
+    """
+    materials = list(product.product_materials.all())
+    if materials:
+        pm = materials[0]
+        saleprice = float(pm.saleprice)
+        mrp = float(pm.mrp) if pm.mrp else saleprice
+        discount = round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice and mrp > 0 else 0.0
+        unit = pm.material.name if pm.material_id else ''
+        return saleprice, mrp, discount, unit
+
+    variants = list(product.variants.all())
+    if variants:
+        v = variants[0]
+        saleprice = float(v.saleprice)
+        mrp = float(v.mrp) if v.mrp else saleprice
+        discount = float(v.discount) if v.discount else (
+            round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice else 0.0
+        )
+        return saleprice, mrp, discount, v.weight_unit
+
+    return 0.0, 0.0, 0.0, ''
+
+
 def format_product_summary(product):
     """Format product for catalog cards and curations."""
-    variants = list(product.variants.all())
     colors = list(product.colors.all())
-
-    saleprice = float(variants[0].saleprice) if variants else 0.0
-    mrp = float(variants[0].mrp) if variants and variants[0].mrp else saleprice
-    discount = float(variants[0].discount) if variants and variants[0].discount else (
-        round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice else 0.0
-    )
+    saleprice, mrp, discount, weight_unit = _get_product_default_pricing(product)
 
     main_img = get_product_main_image(product, colors=colors)
     image_url = f"uploaded_img/{main_img}" if main_img else ''
@@ -223,7 +246,7 @@ def format_product_summary(product):
         'saleprice': saleprice,
         'mrp': mrp,
         'discount': discount,
-        'weight_unit': variants[0].weight_unit if variants else '',
+        'weight_unit': weight_unit,
         'main_image': main_img,
         'image': main_img,
         'image_url': image_url,
@@ -365,7 +388,7 @@ def get_recommended_products(product, limit=8):
     candidates = list(
         Product.objects.exclude(id=product.id)
         .filter(~Q(status__in=['inactive', '0', 'disabled']))
-        .prefetch_related('variants', 'colors', 'ratings', 'categories', 'subcategories')
+        .prefetch_related('variants', 'product_materials__material', 'colors', 'ratings', 'categories', 'subcategories')
         .order_by('-id')
     )
 
@@ -487,7 +510,7 @@ def get_bootstrap_payload():
 
     active_products = list(
         Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled']))
-        .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews')
+        .prefetch_related('variants', 'product_materials__material', 'colors', 'ratings', 'customer_reviews')
     )
     prod_by_id = {p.id: p for p in active_products}
     formatted_by_id = {}
@@ -715,7 +738,15 @@ def store_products_view(request):
             pid = int(product_id)
             product = (
                 Product.objects.filter(id=pid)
-                .prefetch_related('variants', 'colors', 'ratings', 'customer_reviews', 'categories', 'subcategories')
+                .prefetch_related(
+                    'variants',
+                    'product_materials__material',
+                    'colors',
+                    'ratings',
+                    'customer_reviews',
+                    'categories',
+                    'subcategories',
+                )
                 .first()
             )
             if not product:
@@ -769,13 +800,42 @@ def store_products_view(request):
                     'sku': v.sku or f"SKU-{product.id}-{v.id}",
                 })
 
+            # Materials (material-based pricing + material-specific sizes)
+            materials_data = []
+            for pm in product.product_materials.all():
+                m_saleprice = float(pm.saleprice)
+                m_mrp = float(pm.mrp) if pm.mrp else m_saleprice
+                m_discount = (
+                    round(((m_mrp - m_saleprice) / m_mrp) * 100, 1)
+                    if m_mrp > m_saleprice and m_mrp > 0
+                    else 0.0
+                )
+                m_img = _file_name(pm.material.image) if pm.material_id else ''
+                materials_data.append({
+                    'id': pm.id,
+                    'material_id': pm.material_id,
+                    'name': pm.material.name if pm.material_id else '',
+                    'subtitle': (pm.material.subtitle or '') if pm.material_id else '',
+                    'image': m_img,
+                    'image_url': f"uploaded_img/{m_img}" if m_img else '',
+                    'saleprice': m_saleprice,
+                    'mrp': m_mrp,
+                    'discount': m_discount,
+                    'quantity': pm.quantity,
+                    'sizes': parse_material_sizes(pm.sizes),
+                })
+
             # Ratings & Reviews (existing + newly posted customer reviews)
             reviews_data, avg_rating, total_ratings = get_combined_product_reviews(product)
 
             # Dynamic category + subcategory recommended products
             related_products = get_recommended_products(product, limit=8)
 
-            first_variant = variants_data[0] if variants_data else {'saleprice': 0.0, 'mrp': 0.0, 'discount': 0.0}
+            default_pricing = (
+                materials_data[0]
+                if materials_data
+                else (variants_data[0] if variants_data else {'saleprice': 0.0, 'mrp': 0.0, 'discount': 0.0})
+            )
 
             product_data = {
                 'id': product.id,
@@ -795,9 +855,10 @@ def store_products_view(request):
                 'status': product.status,
                 'colors': colors_data,
                 'variants': variants_data,
-                'saleprice': first_variant['saleprice'],
-                'mrp': first_variant['mrp'],
-                'discount': first_variant['discount'],
+                'materials': materials_data,
+                'saleprice': default_pricing['saleprice'],
+                'mrp': default_pricing['mrp'],
+                'discount': default_pricing['discount'],
                 'main_image': gallery[0] if gallery else '',
                 'image': gallery[0] if gallery else '',
                 'image_url': f"uploaded_img/{gallery[0]}" if gallery else '',
@@ -819,7 +880,7 @@ def store_products_view(request):
             })
 
         # 2. Product Catalog List with Filtering & Sorting
-        qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings')
+        qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'product_materials__material', 'colors', 'ratings')
 
         cat_raw = (request.GET.get('category') or request.GET.get('category_id') or '').strip()
         if cat_raw and cat_raw.lower() not in ['all', 'collection', '']:
@@ -885,13 +946,14 @@ def store_products_view(request):
                 Q(metakeyword__icontains=search)
             )
 
-        price_filter = {}
         min_price = request.GET.get('min_price')
         if min_price is not None and str(min_price).strip() != '':
             try:
                 min_val = float(str(min_price).strip())
                 if min_val >= 0:
-                    price_filter['variants__saleprice__gte'] = min_val
+                    qs = qs.filter(
+                        Q(variants__saleprice__gte=min_val) | Q(product_materials__saleprice__gte=min_val)
+                    )
             except (ValueError, TypeError):
                 pass
 
@@ -900,12 +962,11 @@ def store_products_view(request):
             try:
                 max_val = float(str(max_price).strip())
                 if max_val > 0:
-                    price_filter['variants__saleprice__lte'] = max_val
+                    qs = qs.filter(
+                        Q(variants__saleprice__lte=max_val) | Q(product_materials__saleprice__lte=max_val)
+                    )
             except (ValueError, TypeError):
                 pass
-
-        if price_filter:
-            qs = qs.filter(**price_filter).distinct()
 
         # Deduplicate results from M2M queries
         qs = qs.distinct()
@@ -913,9 +974,13 @@ def store_products_view(request):
         # Sorting
         sort = request.GET.get('sort', 'newest')
         if sort == 'price_low':
-            qs = qs.annotate(min_price_val=Min('variants__saleprice')).order_by('min_price_val')
+            qs = qs.annotate(
+                min_price_val=Coalesce(Min('product_materials__saleprice'), Min('variants__saleprice'))
+            ).order_by('min_price_val')
         elif sort == 'price_high':
-            qs = qs.annotate(max_price_val=Max('variants__saleprice')).order_by('-max_price_val')
+            qs = qs.annotate(
+                max_price_val=Coalesce(Max('product_materials__saleprice'), Max('variants__saleprice'))
+            ).order_by('-max_price_val')
         elif sort in ['popular', 'popularity']:
             qs = qs.annotate(num_ratings=Count('ratings')).order_by('-num_ratings', '-id')
         else:
@@ -930,7 +995,7 @@ def store_products_view(request):
         products_list = [format_product_summary(p) for p in current_page.object_list]
 
         # 4 Special products for category page side highlights
-        special_qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors', 'ratings')[:4]
+        special_qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'product_materials__material', 'colors', 'ratings')[:4]
         special_products = [format_product_summary(sp) for sp in special_qs]
 
         result_payload = {
@@ -1362,6 +1427,53 @@ def store_auth_view(request):
 # Logged-in users: saved in DB (CartItem) keyed by email -> syncs across devices & Admin
 # Guests (not logged in): temporary session-only cart -> NEVER saved in DB / Admin
 # --------------------------------------------------------------------------
+def _resolve_cart_selection(product, data):
+    """
+    Resolve (variant_id, saleprice, mrp, variant_text) for a cart item.
+    Supports both Material+Size selections (price determined strictly by selected material)
+    and standard ProductVariant selections.
+    """
+    variant_id = int(data.get('variant_id') or 0)
+    product_material_id = int(data.get('product_material_id') or data.get('material_id') or 0)
+    selected_size = str(data.get('size') or data.get('selected_size') or '').strip()
+
+    pm = None
+    if product_material_id:
+        pm = product.product_materials.select_related('material').filter(id=product_material_id).first()
+        if not pm:
+            pm = product.product_materials.select_related('material').filter(material_id=product_material_id).first()
+    elif not variant_id:
+        pm = product.product_materials.select_related('material').first()
+
+    if pm:
+        saleprice = pm.saleprice
+        mrp = pm.mrp if pm.mrp and pm.mrp > 0 else saleprice
+        sizes_list = pm.parse_sizes()
+        mat_name = pm.material.name if pm.material_id else 'Material'
+        chosen_size = ''
+        if selected_size:
+            for s in sizes_list:
+                if selected_size.lower() in (s['raw'].lower(), s['label'].lower()):
+                    chosen_size = s['raw']
+                    break
+            if not chosen_size:
+                chosen_size = selected_size
+        elif sizes_list:
+            chosen_size = sizes_list[0]['raw']
+
+        v_text = f"{mat_name} • {chosen_size}" if chosen_size else mat_name
+        return 0, saleprice, mrp, v_text[:255]
+
+    variant = product.variants.filter(id=variant_id).first() if variant_id else None
+    if not variant:
+        variant = product.variants.first()
+
+    saleprice = variant.saleprice if variant else Decimal('0.00')
+    mrp = variant.mrp if variant and variant.mrp else saleprice
+    v_text = variant.weight_unit if variant and variant.weight_unit else 'Standard'
+    return (variant.id if variant else 0), saleprice, mrp, v_text
+
+
 @csrf_exempt
 def store_cart_view(request):
     try:
@@ -1375,24 +1487,21 @@ def store_cart_view(request):
 
             if request.method == 'POST' and action == 'add':
                 pid = int(data.get('pid') or data.get('product_id') or 0)
-                variant_id = int(data.get('variant_id') or 0)
                 qty = max(1, int(data.get('quantity') or 1))
 
                 if not pid:
                     return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
 
-                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                product = (
+                    Product.objects.filter(id=pid)
+                    .prefetch_related('variants', 'product_materials__material', 'colors')
+                    .first()
+                )
                 if not product:
                     return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
 
-                variant = product.variants.filter(id=variant_id).first() if variant_id else None
-                if not variant:
-                    variant = product.variants.first()
-
                 main_img = get_product_main_image(product)
-                saleprice = variant.saleprice if variant else Decimal('0.00')
-                mrp = variant.mrp if variant and variant.mrp else saleprice
-                v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
+                resolved_vid, saleprice, mrp, v_text = _resolve_cart_selection(product, data)
 
                 existing = CartItem.objects.filter(
                     user_email__iexact=email, product=product, variant_text=v_text
@@ -1408,7 +1517,7 @@ def store_cart_view(request):
                         user_id=email,
                         user_email=email,
                         product=product,
-                        variant_id=variant.id if variant else 0,
+                        variant_id=resolved_vid,
                         productname=product.productname,
                         saleprice=saleprice,
                         mrp=mrp,
@@ -1475,24 +1584,23 @@ def store_cart_view(request):
 
         if request.method == 'POST' and action == 'add':
             pid = int(data.get('pid') or data.get('product_id') or 0)
-            variant_id = int(data.get('variant_id') or 0)
             qty = max(1, int(data.get('quantity') or 1))
 
             if not pid:
                 return JsonResponse({'success': False, 'error': 'Product ID is required'}, status=400)
 
-            product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+            product = (
+                Product.objects.filter(id=pid)
+                .prefetch_related('variants', 'product_materials__material', 'colors')
+                .first()
+            )
             if not product:
                 return JsonResponse({'success': False, 'error': 'Product not found'}, status=404)
 
-            variant = product.variants.filter(id=variant_id).first() if variant_id else None
-            if not variant:
-                variant = product.variants.first()
-
             main_img = get_product_main_image(product)
-            saleprice = float(variant.saleprice) if variant else 0.0
-            mrp = float(variant.mrp) if variant and variant.mrp else saleprice
-            v_text = (variant.weight_unit if variant and variant.weight_unit else 'Standard')
+            resolved_vid, saleprice_dec, mrp_dec, v_text = _resolve_cart_selection(product, data)
+            saleprice = float(saleprice_dec)
+            mrp = float(mrp_dec)
 
             found = False
             for item in guest_cart:
@@ -1508,7 +1616,7 @@ def store_cart_view(request):
                     'id': new_id,
                     'pid': product.id,
                     'product_id': product.id,
-                    'variant_id': variant.id if variant else 0,
+                    'variant_id': resolved_vid,
                     'productname': product.productname,
                     'name': product.productname,
                     'saleprice': saleprice,
@@ -2241,18 +2349,17 @@ def store_wishlist_view(request):
 
             if request.method == 'POST' and pid > 0:
                 if action == 'add':
-                    product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                    product = Product.objects.filter(id=pid).prefetch_related('variants', 'product_materials__material', 'colors').first()
                     if product:
                         main_img = get_product_main_image(product)
-                        variant = product.variants.first()
-                        saleprice = variant.saleprice if variant else Decimal('0.00')
+                        saleprice, _, _, _ = _get_product_default_pricing(product)
                         WishlistItem.objects.update_or_create(
                             user_id=email,
                             product=product,
                             defaults={
                                 'user_email': email,
                                 'productname': product.productname,
-                                'saleprice': saleprice,
+                                'saleprice': Decimal(str(saleprice)),
                                 'main_image': main_img,
                             },
                         )
@@ -2263,17 +2370,16 @@ def store_wishlist_view(request):
                     if existing:
                         existing.delete()
                     else:
-                        product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                        product = Product.objects.filter(id=pid).prefetch_related('variants', 'product_materials__material', 'colors').first()
                         if product:
                             main_img = get_product_main_image(product)
-                            variant = product.variants.first()
-                            saleprice = variant.saleprice if variant else Decimal('0.00')
+                            saleprice, _, _, _ = _get_product_default_pricing(product)
                             WishlistItem.objects.create(
                                 user_id=email,
                                 user_email=email,
                                 product=product,
                                 productname=product.productname,
-                                saleprice=saleprice,
+                                saleprice=Decimal(str(saleprice)),
                                 main_image=main_img,
                             )
 
@@ -2312,11 +2418,10 @@ def store_wishlist_view(request):
                 if exists_idx is not None:
                     guest_wishlist.pop(exists_idx)
             elif action in ('add', 'toggle') and exists_idx is None:
-                product = Product.objects.filter(id=pid).prefetch_related('variants', 'colors').first()
+                product = Product.objects.filter(id=pid).prefetch_related('variants', 'product_materials__material', 'colors').first()
                 if product:
                     main_img = get_product_main_image(product)
-                    variant = product.variants.first()
-                    saleprice = float(variant.saleprice) if variant else 0.0
+                    saleprice, _, _, _ = _get_product_default_pricing(product)
                     guest_wishlist.insert(0, {
                         'id': pid,
                         'pid': product.id,
@@ -2355,7 +2460,7 @@ def store_search_view(request):
             Q(category__icontains=q) |
             Q(subcategory__icontains=q) |
             Q(metakeyword__icontains=q)
-        ).filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'colors')[:20]
+        ).filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'product_materials__material', 'colors')[:20]
 
         results = [format_product_summary(p) for p in qs]
 

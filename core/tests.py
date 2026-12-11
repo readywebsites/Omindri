@@ -16,9 +16,11 @@ from .models import (
     CartItem,
     Category,
     EmailOTP,
+    Material,
     Order,
     Product,
     ProductColor,
+    ProductMaterial,
     ProductRating,
     ProductVariant,
     StoneAuthenticity,
@@ -130,6 +132,10 @@ class ProductAdminImageUploadTests(TestCase):
             'variants-0-saleprice': '999.00',
             'variants-0-mrp': '1500.00',
             'variants-0-quantity': '10',
+            'product_materials-TOTAL_FORMS': '0',
+            'product_materials-INITIAL_FORMS': '0',
+            'product_materials-MIN_NUM_FORMS': '0',
+            'product_materials-MAX_NUM_FORMS': '1000',
         }
         resp = self.client.post(url, post_data)
         self.assertEqual(resp.status_code, 302)
@@ -228,6 +234,10 @@ class ProductAdminImageUploadTests(TestCase):
             'variants-0-saleprice': '999.00',
             'variants-0-mrp': '1500.00',
             'variants-0-quantity': '10',
+            'product_materials-TOTAL_FORMS': '0',
+            'product_materials-INITIAL_FORMS': '0',
+            'product_materials-MIN_NUM_FORMS': '0',
+            'product_materials-MAX_NUM_FORMS': '1000',
         }
         save_resp = self.client.post(url, post_data)
         self.assertEqual(save_resp.status_code, 302)
@@ -283,6 +293,10 @@ class ProductAdminImageUploadTests(TestCase):
             'variants-0-saleprice': '999.00',
             'variants-0-mrp': '1500.00',
             'variants-0-quantity': '10',
+            'product_materials-TOTAL_FORMS': '0',
+            'product_materials-INITIAL_FORMS': '0',
+            'product_materials-MIN_NUM_FORMS': '0',
+            'product_materials-MAX_NUM_FORMS': '1000',
         }
         save_resp = self.client.post(url, post_data)
         self.assertEqual(save_resp.status_code, 302)
@@ -1076,4 +1090,158 @@ class ShiprocketIntegrationTests(TestCase):
         self.assertEqual(order.shiprocket_awb_code, 'SR1234567890')
         self.assertEqual(order.shiprocket_courier_name, 'BlueDart Surface')
         self.assertEqual(order.payment_status, 'packed')
+
+
+class ProductMaterialFeatureTests(TestCase):
+    def setUp(self):
+        self.temp_media = tempfile.mkdtemp()
+        self.override = override_settings(MEDIA_ROOT=self.temp_media)
+        self.override.enable()
+
+        self.admin_user = User.objects.create_superuser(
+            username='matadmin',
+            email='matadmin@omindri.com',
+            password='testpassword123',
+        )
+        self.mat_magsnap = Material.objects.create(
+            name='MagSnap 4',
+            subtitle='Z lock • SteelCore inside',
+            image='materials/magsnap.png',
+        )
+        self.mat_elastic = Material.objects.create(
+            name='Korean Elastic',
+            subtitle='Stretch fit • Budget Friendly',
+            image='materials/elastic.png',
+        )
+        self.product = Product.objects.create(
+            productname='Super 9 Chakra Natural Stone Bracelet',
+            category='Energy Stone',
+            subcategory='Bracelets',
+            status='active',
+        )
+        ProductColor.objects.create(
+            product=self.product,
+            color_name='Default',
+            main_image='bracelet_main.webp',
+        )
+        self.pm_magsnap = ProductMaterial.objects.create(
+            product=self.product,
+            material=self.mat_magsnap,
+            saleprice='1199.00',
+            mrp='1499.00',
+            sizes='S (13.6 cm), M (15.3 cm), L (17.0 cm), XL (18.6 cm)',
+            quantity=15,
+            sort_order=1,
+        )
+        self.pm_elastic = ProductMaterial.objects.create(
+            product=self.product,
+            material=self.mat_elastic,
+            saleprice='899.00',
+            mrp='1199.00',
+            sizes='Free Size, M (15.3 cm), L (17.0 cm)',
+            quantity=25,
+            sort_order=2,
+        )
+
+    def tearDown(self):
+        self.override.disable()
+        shutil.rmtree(self.temp_media, ignore_errors=True)
+
+    def test_admin_material_and_product_material_inline_render(self):
+        self.client.force_login(self.admin_user)
+        mat_add_resp = self.client.get(reverse('admin:core_material_add'))
+        self.assertEqual(mat_add_resp.status_code, 200)
+        mat_html = mat_add_resp.content.decode('utf-8')
+        self.assertIn('name="name"', mat_html)
+        self.assertIn('name="image"', mat_html)
+
+        prod_change_resp = self.client.get(reverse('admin:core_product_change', args=[self.product.pk]))
+        self.assertEqual(prod_change_resp.status_code, 200)
+        prod_html = prod_change_resp.content.decode('utf-8')
+        self.assertIn('product_materials-0-material', prod_html)
+        self.assertIn('MagSnap 4', prod_html)
+        self.assertIn('Korean Elastic', prod_html)
+
+    def test_product_detail_and_catalog_return_material_pricing_and_sizes(self):
+        detail_resp = self.client.get(f'/api/store_products.php?id={self.product.pk}')
+        self.assertEqual(detail_resp.status_code, 200)
+        prod = detail_resp.json()['product']
+        self.assertEqual(prod['saleprice'], 1199.0)
+        self.assertEqual(prod['mrp'], 1499.0)
+        self.assertEqual(len(prod['materials']), 2)
+
+        first = prod['materials'][0]
+        self.assertEqual(first['name'], 'MagSnap 4')
+        self.assertEqual(first['subtitle'], 'Z lock • SteelCore inside')
+        self.assertEqual(first['image'], 'materials/magsnap.png')
+        self.assertEqual(first['saleprice'], 1199.0)
+        self.assertEqual(len(first['sizes']), 4)
+        self.assertEqual(first['sizes'][0], {'label': 'S', 'sublabel': '13.6 cm', 'raw': 'S (13.6 cm)'})
+
+        second = prod['materials'][1]
+        self.assertEqual(second['name'], 'Korean Elastic')
+        self.assertEqual(second['saleprice'], 899.0)
+        self.assertEqual(len(second['sizes']), 3)
+        self.assertEqual(second['sizes'][0], {'label': 'Free Size', 'sublabel': '', 'raw': 'Free Size'})
+
+        list_resp = self.client.get('/api/store_products.php?min_price=800&max_price=1000')
+        self.assertEqual(list_resp.status_code, 200)
+        listed_ids = [item['id'] for item in list_resp.json()['data']['products']]
+        self.assertIn(self.product.pk, listed_ids)
+
+    def test_cart_uses_material_price_not_size_and_keeps_distinct_sizes(self):
+        # Add MagSnap 4 in size M -> price should be 1199.00
+        resp1 = self.client.post(
+            '/api/store_cart.php',
+            data={
+                'action': 'add',
+                'pid': self.product.pk,
+                'product_material_id': self.pm_magsnap.pk,
+                'size': 'M (15.3 cm)',
+                'quantity': 1,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp1.status_code, 200)
+        items1 = resp1.json()['cart']['items']
+        self.assertEqual(len(items1), 1)
+        self.assertEqual(items1[0]['saleprice'], 1199.0)
+        self.assertEqual(items1[0]['variant_text'], 'MagSnap 4 • M (15.3 cm)')
+
+        # Add MagSnap 4 in size XL -> same price (1199.00), separate cart line
+        resp2 = self.client.post(
+            '/api/store_cart.php',
+            data={
+                'action': 'add',
+                'pid': self.product.pk,
+                'product_material_id': self.pm_magsnap.pk,
+                'size': 'XL (18.6 cm)',
+                'quantity': 1,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp2.status_code, 200)
+        items2 = resp2.json()['cart']['items']
+        self.assertEqual(len(items2), 2)
+        self.assertEqual(items2[0]['saleprice'], 1199.0)
+        self.assertEqual(items2[0]['variant_text'], 'MagSnap 4 • XL (18.6 cm)')
+
+        # Add Korean Elastic in Free Size -> price should be 899.00
+        resp3 = self.client.post(
+            '/api/store_cart.php',
+            data={
+                'action': 'add',
+                'pid': self.product.pk,
+                'product_material_id': self.pm_elastic.pk,
+                'size': 'Free Size',
+                'quantity': 2,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp3.status_code, 200)
+        items3 = resp3.json()['cart']['items']
+        self.assertEqual(len(items3), 3)
+        self.assertEqual(items3[0]['saleprice'], 899.0)
+        self.assertEqual(items3[0]['variant_text'], 'Korean Elastic • Free Size')
+        self.assertEqual(resp3.json()['cart']['subtotal'], 1199.0 + 1199.0 + 2 * 899.0)
 

@@ -13,6 +13,8 @@ class CoreConfig(AppConfig):
             Product,
             ProductColor,
             ProductVariant,
+            Material,
+            ProductMaterial,
             ProductRating,
             CustomerReview,
         )
@@ -28,6 +30,8 @@ class CoreConfig(AppConfig):
             Product,
             ProductColor,
             ProductVariant,
+            Material,
+            ProductMaterial,
             ProductRating,
             CustomerReview,
         ):

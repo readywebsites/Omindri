@@ -195,6 +195,110 @@ class ProductVariant(models.Model):
         return f"{self.product.productname} - {self.weight_unit} (Rs. {self.saleprice})"
 
 
+def parse_material_sizes(sizes_text):
+    """
+    Parse comma-separated material sizes into structured dicts.
+    Supports:
+      - "S (13.6 cm), M (15.3 cm)" -> label="S", sublabel="13.6 cm"
+      - "S | 13.6 cm" -> label="S", sublabel="13.6 cm"
+      - "S: 13.6 cm" -> label="S", sublabel="13.6 cm"
+      - "6mm, 8mm, 10mm" -> label="6mm", sublabel=""
+    """
+    if not sizes_text:
+        return []
+    parsed = []
+    for raw_part in str(sizes_text).split(','):
+        token = raw_part.strip()
+        if not token:
+            continue
+        label = token
+        sublabel = ''
+        if '(' in token and token.endswith(')'):
+            idx = token.rfind('(')
+            head = token[:idx].strip()
+            tail = token[idx + 1:-1].strip()
+            if head:
+                label = head
+                sublabel = tail
+        elif '|' in token:
+            head, tail = token.split('|', 1)
+            label = head.strip()
+            sublabel = tail.strip()
+        elif ':' in token:
+            head, tail = token.split(':', 1)
+            label = head.strip()
+            sublabel = tail.strip()
+        parsed.append({
+            'label': label,
+            'sublabel': sublabel,
+            'raw': token,
+        })
+    return parsed
+
+
+class Material(models.Model):
+    name = models.CharField(max_length=150, unique=True, verbose_name='Material Name')
+    subtitle = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        verbose_name='Subtitle / Short Spec',
+        help_text='Optional tagline shown under the material name (e.g. "Z lock • SteelCore inside").',
+    )
+    image = models.FileField(
+        upload_to='materials/',
+        max_length=255,
+        blank=True,
+        null=True,
+        verbose_name='Material Image',
+        help_text='Image displayed on the material selection card on the product detail page.',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'materials'
+        ordering = ['name', 'id']
+        verbose_name = 'Material'
+        verbose_name_plural = 'Materials'
+
+    def __str__(self):
+        return self.name
+
+
+class ProductMaterial(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='product_materials')
+    material = models.ForeignKey(
+        Material,
+        on_delete=models.CASCADE,
+        related_name='product_links',
+        verbose_name='Material',
+    )
+    saleprice = models.DecimalField(max_digits=10, decimal_places=2, default=0.00, verbose_name='Sale Price (Rs.)')
+    mrp = models.DecimalField(max_digits=10, decimal_places=2, default=0.00, verbose_name='MRP (Rs.)')
+    sizes = models.CharField(
+        max_length=500,
+        blank=True,
+        default='',
+        verbose_name='Available Sizes',
+        help_text='Comma-separated sizes for this material. Put optional measurement in parentheses, e.g. "S (13.6 cm), M (15.3 cm), L (17.0 cm), XL (18.6 cm)".',
+    )
+    quantity = models.IntegerField(default=10, verbose_name='Stock Qty')
+    sort_order = models.PositiveIntegerField(default=0, verbose_name='Order')
+
+    class Meta:
+        db_table = 'product_materials'
+        ordering = ['sort_order', 'id']
+        unique_together = ('product', 'material')
+        verbose_name = 'Product Material'
+        verbose_name_plural = '🧱 Materials, Material Pricing & Sizes'
+
+    def parse_sizes(self):
+        return parse_material_sizes(self.sizes)
+
+    def __str__(self):
+        return f"{self.product.productname} - {self.material.name} (Rs. {self.saleprice})"
+
+
 class ProductRating(models.Model):
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='ratings')
     user_id = models.CharField(max_length=100, blank=True, default='')

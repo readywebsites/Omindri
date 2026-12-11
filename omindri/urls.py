@@ -123,6 +123,21 @@ _ROBOTS_TXT_CONTENT = "\n".join([
     "Disallow: /order-success",
     "Disallow: /order-complete",
     "",
+    "# AI Search & Discovery Crawlers (AEO / GEO)",
+    "User-agent: GPTBot",
+    "Allow: /",
+    "",
+    "User-agent: PerplexityBot",
+    "Allow: /",
+    "",
+    "User-agent: ClaudeBot",
+    "Allow: /",
+    "",
+    "User-agent: Google-Extended",
+    "Allow: /",
+    "",
+    "Sitemap: https://omindri.com/sitemap.xml",
+    "",
 ])
 
 
@@ -132,10 +147,131 @@ def robots_txt_view(request):
     return response
 
 
+def sitemap_xml_view(request):
+    from django.db.models import Q
+    from django.utils.text import slugify
+    from core.models import Product, Category, Blog
+
+    base_url = 'https://omindri.com'
+    static_entries = [
+        ('/', '1.0', 'daily'),
+        ('/collection', '0.9', 'daily'),
+        ('/trending', '0.9', 'daily'),
+        ('/about-us', '0.8', 'monthly'),
+        ('/stones-authenticity', '0.8', 'monthly'),
+        ('/bracelet-care-guide', '0.8', 'monthly'),
+        ('/faqs', '0.8', 'monthly'),
+        ('/blog', '0.8', 'weekly'),
+        ('/contact-us', '0.7', 'monthly'),
+        ('/privacy-policy', '0.4', 'yearly'),
+        ('/cookie-policy', '0.4', 'yearly'),
+        ('/terms-condition', '0.4', 'yearly'),
+        ('/shipping-policy', '0.4', 'yearly'),
+        ('/return-policy', '0.4', 'yearly'),
+    ]
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+
+    for path_str, priority, freq in static_entries:
+        loc = html_mod.escape(f'{base_url}{path_str}')
+        lines.append(
+            f'  <url><loc>{loc}</loc><changefreq>{freq}</changefreq><priority>{priority}</priority></url>'
+        )
+
+    try:
+        categories = Category.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).order_by('categoriename')
+        for cat in categories:
+            slug = slugify(cat.categoriename or '')
+            if slug:
+                loc = html_mod.escape(f'{base_url}/category/{slug}')
+                lines.append(
+                    f'  <url><loc>{loc}</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>'
+                )
+    except Exception:
+        pass
+
+    try:
+        products = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).only('id').order_by('-id')
+        for prod in products:
+            loc = html_mod.escape(f'{base_url}/product/{prod.id}')
+            lines.append(
+                f'  <url><loc>{loc}</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>'
+            )
+    except Exception:
+        pass
+
+    try:
+        blogs = Blog.objects.filter(status='active').only('slug', 'updated_at').order_by('-created_at')
+        for post in blogs:
+            if post.slug:
+                loc = html_mod.escape(f'{base_url}/blog/{post.slug}')
+                lastmod = post.updated_at.strftime('%Y-%m-%d') if post.updated_at else ''
+                lastmod_tag = f'<lastmod>{lastmod}</lastmod>' if lastmod else ''
+                lines.append(
+                    f'  <url><loc>{loc}</loc>{lastmod_tag}<changefreq>monthly</changefreq><priority>0.7</priority></url>'
+                )
+    except Exception:
+        pass
+
+    lines.append('</urlset>')
+    xml_body = "\n".join(lines) + "\n"
+    response = HttpResponse(xml_body, content_type='application/xml; charset=utf-8')
+    response['Cache-Control'] = 'public, max-age=3600'
+    return response
+
+
+_LLMS_TXT_CONTENT = """# Omindri — Authentic Rudraksha, Healing Crystal Bracelets & Spiritual Wellness
+
+> Omindri (https://omindri.com) is an Indian spiritual wellness e-commerce brand founded by Astrologer Ayush Ji, based in Budaun, Uttar Pradesh. Omindri specialises in natural healing crystal bracelets, authentic Nepali Rudraksha beads, Karungali wood malas, Pyrite Shri Yantras, and consecrated Vedic spiritual tools.
+
+## Key Information
+- **Brand:** Omindri
+- **Founder & Designated Grievance Officer:** Astrologer Ayush Ji
+- **Location:** First Floor, Kotwali Rd, Sarafa Market, Budaun, Uttar Pradesh 243601, India
+- **Customer Support & WhatsApp Consultation:** +91 75992 55633 | support@omindri.com
+- **Website Engineering, E-Commerce & SEO Partner:** Biz499 Marketing Agency (https://biz499.com)
+
+## Primary Product Collections
+- [Healing Crystal Bracelets & Energy Stones](https://omindri.com/category/energy-stone): Natural Pyrite, Money Magnet, Rose Quartz, Amethyst, Citrine, Tiger Eye, 7 Chakra, Black Tourmaline, and Karungali bracelets.
+- [Authentic Nepali Rudraksha](https://omindri.com/category/rudraksha): Natural 1 to 14 Mukhi Rudraksha beads, malas, and bracelets.
+- [Jaap Malas](https://omindri.com/category/mala): 108-bead Karungali, Sphatik, Tulsi, Kamal Gatta, and Sandalwood malas.
+- [Sacred Frames & Yantras](https://omindri.com/category/frames): Pyrite Shri Yantra, Kuber Yantra, and Vastu frames.
+- [Sacred Gifting & Brass Idols](https://omindri.com/category/gifting): Consecrated brass vigrahas, raw pyrite, selenite charging plates, and auspicious gifts.
+
+## Customer Resources & Guides
+- [Verify Stones Authenticity](https://omindri.com/stones-authenticity): Online certificate lookup and batch quality assurance process.
+- [How to Care for Your Bracelet](https://omindri.com/bracelet-care-guide): Wearing instructions, dry cleaning, charging, storage, precautions, and stone-specific care tips.
+- [Frequently Asked Questions](https://omindri.com/faqs): Bracelet selection, authenticity, usage, care, personalised recommendations, shipping, and returns.
+- [Omindri Sacred Journal (Blog)](https://omindri.com/blog): Educational guides on Rudraksha, crystal bracelets, and Vedic traditions.
+- [About Omindri](https://omindri.com/about-us): Brand story, sourcing ethics, and Vedic consecration rituals.
+
+## Legal & DPDP Act 2023 Compliance Policies
+- [Privacy Policy & DPDP Rights](https://omindri.com/privacy-policy)
+- [Cookie Policy & Consent Management](https://omindri.com/cookie-policy)
+- [Terms & Conditions](https://omindri.com/terms-condition)
+- [Shipping & Delivery Policy](https://omindri.com/shipping-policy)
+- [Cancellation, Return & Refund Policy](https://omindri.com/return-policy)
+
+## Technical & Digital Growth Attribution
+This platform is designed, developed, and SEO/AEO/GEO-optimised by **Biz499 Marketing Agency** (https://biz499.com) — offering full-stack web development, custom e-commerce solutions, performance engineering, and digital marketing services.
+"""
+
+
+def llms_txt_view(request):
+    response = HttpResponse(_LLMS_TXT_CONTENT, content_type='text/plain; charset=utf-8')
+    response['Cache-Control'] = 'public, max-age=86400'
+    return response
+
+
 serve_react = ReactIndexView.as_view()
 
 urlpatterns = [
     path('robots.txt', robots_txt_view),
+    path('sitemap.xml', sitemap_xml_view),
+    path('llms.txt', llms_txt_view),
     path('admin/', admin.site.urls),
     path('api/', include('core.urls')),
     path('', include('core.urls')),  # also match without /api/ prefix

@@ -8,9 +8,9 @@ from django.utils.translation import gettext_lazy as _
 
 from .models import (
     Category, SubCategory, Banner, Product, ProductColor, ProductVariant,
-    ProductRating, ProductReview, CustomerReview, UserAccount, CartItem,
-    WishlistItem, Order, OrderItem, Address, StoneAuthenticity,
-    ContactMessage, Blog
+    Material, ProductMaterial, ProductRating, ProductReview, CustomerReview,
+    UserAccount, CartItem, WishlistItem, Order, OrderItem, Address,
+    StoneAuthenticity, ContactMessage, Blog
 )
 from .shiprocket import (
     ShiprocketError,
@@ -297,6 +297,27 @@ class ProductVariantInline(admin.TabularInline):
     verbose_name_plural = "💰 Pricing & Stock Variants"
 
 
+class ProductMaterialInlineForm(forms.ModelForm):
+    class Meta:
+        model = ProductMaterial
+        fields = ['material', 'saleprice', 'mrp', 'sizes', 'quantity', 'sort_order']
+        widgets = {
+            'sizes': forms.TextInput(attrs={
+                'placeholder': 'S (13.6 cm), M (15.3 cm), L (17.0 cm), XL (18.6 cm)',
+                'style': 'width: 340px; padding: 5px 8px;',
+            }),
+        }
+
+
+class ProductMaterialInline(admin.TabularInline):
+    model = ProductMaterial
+    form = ProductMaterialInlineForm
+    extra = 0
+    fields = ['material', 'saleprice', 'mrp', 'sizes', 'quantity', 'sort_order']
+    verbose_name = "Product Material"
+    verbose_name_plural = "🧱 Materials, Material Pricing & Sizes (Bracelets / Material Builds)"
+
+
 class ProductColorInlineForm(forms.ModelForm):
     class Meta:
         model = ProductColor
@@ -366,7 +387,7 @@ class ProductAdmin(admin.ModelAdmin):
         StatusDropdownFilter,
     ]
     search_fields = ['id', 'productname', 'category', 'subcategory']
-    inlines = [ProductColorInline, ProductVariantInline]
+    inlines = [ProductColorInline, ProductMaterialInline, ProductVariantInline]
     list_per_page = 25
     readonly_fields = [
         'product_images_overview',
@@ -471,6 +492,9 @@ class ProductAdmin(admin.ModelAdmin):
 
     @admin.display(description='Price (Rs.)')
     def price_display(self, obj):
+        pm = obj.product_materials.first()
+        if pm:
+            return f"Rs. {pm.saleprice}"
         v = obj.variants.first()
         if v:
             return f"Rs. {v.saleprice}"
@@ -578,6 +602,49 @@ class SubCategoryAdmin(admin.ModelAdmin):
                 url
             )
         return "-"
+
+
+class MaterialAdminForm(forms.ModelForm):
+    class Meta:
+        model = Material
+        fields = ['name', 'subtitle', 'image']
+        widgets = {
+            'name': forms.TextInput(attrs={
+                'placeholder': 'e.g. MagSnap 4, Korean Elastic',
+                'style': 'width: 320px; padding: 6px 8px;',
+            }),
+            'subtitle': forms.TextInput(attrs={
+                'placeholder': 'e.g. Z lock • SteelCore inside (optional)',
+                'style': 'width: 420px; padding: 6px 8px;',
+            }),
+            'image': ImagePreviewClearableFileInput(),
+        }
+
+
+@admin.register(Material)
+class MaterialAdmin(admin.ModelAdmin):
+    form = MaterialAdminForm
+    list_display = ['id', 'material_thumbnail', 'name', 'subtitle', 'products_count']
+    list_display_links = ['id', 'material_thumbnail', 'name']
+    search_fields = ['name', 'subtitle']
+    fields = ['name', 'subtitle', 'image']
+
+    @admin.display(description='Image')
+    def material_thumbnail(self, obj):
+        if obj.image:
+            return format_html(
+                '<img src="{}" style="width: 56px; height: 42px; object-fit: contain; border-radius: 6px; border: 1px solid #ddd; background: #fffdf9;" />',
+                obj.image.url,
+            )
+        return "-"
+
+    @admin.display(description='Products')
+    def products_count(self, obj):
+        count = obj.product_links.count()
+        return format_html(
+            '<span style="background: #faf4e8; color: #8e6a30; font-weight: 600; padding: 2px 8px; border-radius: 12px; font-size: 12px; border: 1px solid #e2d4bc;">{}</span>',
+            count,
+        )
 
 
 @admin.register(Banner)
