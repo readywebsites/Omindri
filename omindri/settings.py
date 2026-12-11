@@ -43,8 +43,8 @@ def _csv_env(name: str, default=None):
 # Environment & Domain Configuration
 DJANGO_ENV = os.environ.get('DJANGO_ENV', 'development').strip().lower()
 IS_PRODUCTION = DJANGO_ENV == 'production'
-LIVE_DOMAIN = os.environ.get('LIVE_DOMAIN', 'omindri.biz499.com').strip().lower().removeprefix('https://').removeprefix('http://').rstrip('/')
-EXTRA_LIVE_DOMAINS = ['omindri.biz499.com', 'omindri.com']
+LIVE_DOMAIN = os.environ.get('LIVE_DOMAIN', 'omindri.com').strip().lower().removeprefix('https://').removeprefix('http://').rstrip('/')
+EXTRA_LIVE_DOMAINS = ['omindri.com', 'omindri.com']
 
 # React Build Directory:
 # Prefer backend/dist (deployed alongside backend), fallback to react-frontend/dist
