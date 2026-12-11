@@ -33,18 +33,9 @@ def _load_dotenv(env_path: Path):
 _load_dotenv(BASE_DIR / '.env')
 
 
-def _csv_env(name: str, default=None):
-    raw = os.environ.get(name, '').strip()
-    if not raw:
-        return list(default or [])
-    return [item.strip() for item in raw.split(',') if item.strip()]
-
-
-# Environment & Domain Configuration
+# Environment Configuration
 DJANGO_ENV = os.environ.get('DJANGO_ENV', 'development').strip().lower()
 IS_PRODUCTION = DJANGO_ENV == 'production'
-LIVE_DOMAIN = os.environ.get('LIVE_DOMAIN', 'omindri.com').strip().lower().removeprefix('https://').removeprefix('http://').rstrip('/')
-EXTRA_LIVE_DOMAINS = ['omindri.com', 'omindri.com']
 
 # React Build Directory:
 # Prefer backend/dist (deployed alongside backend), fallback to react-frontend/dist
@@ -59,14 +50,12 @@ SECRET_KEY = os.environ.get(
 )
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False' if IS_PRODUCTION else 'True').strip().lower() in ('1', 'true', 'yes', 'on')
 
-_all_live_domains = list(dict.fromkeys([LIVE_DOMAIN] + EXTRA_LIVE_DOMAINS))
-_default_allowed_hosts = ['127.0.0.1', 'localhost']
-for _domain in _all_live_domains:
-    _default_allowed_hosts.extend([_domain, f'www.{_domain}', f'.{_domain}'])
-if not IS_PRODUCTION:
-    _default_allowed_hosts.append('*')
-
-ALLOWED_HOSTS = list(dict.fromkeys(_default_allowed_hosts + _csv_env('DJANGO_ALLOWED_HOSTS')))
+ALLOWED_HOSTS = [
+    'omindri.com',
+    'www.omindri.com',
+    '127.0.0.1',
+    'localhost',
+]
 
 # Application definition
 INSTALLED_APPS = [
@@ -154,7 +143,14 @@ STATICFILES_DIRS = [REACT_DIST_DIR / 'assets'] if (REACT_DIST_DIR / 'assets').ex
 MEDIA_URL = '/uploaded_img/'
 MEDIA_ROOT = BASE_DIR / 'uploaded_img'
 
-# Origins for Local (127.0.0.1 / localhost) and Live Domain (omindri.com)
+# Origins for Live Domain (omindri.com) and Local (127.0.0.1 / localhost)
+_LIVE_ORIGINS = [
+    'https://omindri.com',
+    'https://www.omindri.com',
+    'http://omindri.com',
+    'http://www.omindri.com',
+]
+
 _LOCAL_ORIGINS = [
     'http://127.0.0.1:5173',
     'http://localhost:5173',
@@ -164,21 +160,10 @@ _LOCAL_ORIGINS = [
     'http://localhost:8000',
 ]
 
-_LIVE_ORIGINS = []
-for _domain in _all_live_domains:
-    _LIVE_ORIGINS.extend([
-        f'https://{_domain}',
-        f'https://www.{_domain}',
-        f'http://{_domain}',
-        f'http://www.{_domain}',
-    ])
-
 # CORS Settings (explicit origins so credentials/cookies work cleanly on both local & live)
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOWED_ORIGINS = list(
-    dict.fromkeys(_LIVE_ORIGINS + _LOCAL_ORIGINS + _csv_env('DJANGO_CORS_ALLOWED_ORIGINS'))
-)
+CORS_ALLOWED_ORIGINS = _LIVE_ORIGINS + _LOCAL_ORIGINS
 CORS_ALLOW_HEADERS = [
     'accept',
     'accept-encoding',
@@ -192,10 +177,8 @@ CORS_ALLOW_HEADERS = [
     'x-guest-id',
 ]
 
-# CSRF Trusted Origins (essential for https://<domain>/admin/ and POST requests)
-CSRF_TRUSTED_ORIGINS = list(
-    dict.fromkeys(_LIVE_ORIGINS + _LOCAL_ORIGINS + _csv_env('DJANGO_CSRF_TRUSTED_ORIGINS'))
-)
+# CSRF Trusted Origins (essential for https://omindri.com/admin/ and POST requests)
+CSRF_TRUSTED_ORIGINS = _LIVE_ORIGINS + _LOCAL_ORIGINS
 
 # Reverse Proxy & HTTPS Headers (for Nginx / Apache / Cloudflare on live server)
 USE_X_FORWARDED_HOST = True

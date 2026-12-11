@@ -16,7 +16,7 @@ from django.core.validators import validate_email
 from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.db.models import Q, Min, Max, Avg, Count
+from django.db.models import Q, Min, Max, Avg, Count, Case, When, IntegerField
 from django.db.models.functions import Coalesce
 from django.core.paginator import Paginator
 
@@ -195,11 +195,12 @@ def _save_customer_review(request, data):
 def _get_product_default_pricing(product):
     """
     Return (saleprice, mrp, discount, weight_unit) for a product.
-    Prefers ProductMaterial pricing if materials are configured, otherwise ProductVariant.
+    Prefers positive-priced ProductMaterial if configured, otherwise positive-priced ProductVariant.
     """
     materials = list(product.product_materials.all())
-    if materials:
-        pm = materials[0]
+    pos_materials = [m for m in materials if float(m.saleprice or 0) > 0]
+    if pos_materials:
+        pm = pos_materials[0]
         saleprice = float(pm.saleprice)
         mrp = float(pm.mrp) if pm.mrp else saleprice
         discount = round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice and mrp > 0 else 0.0
@@ -207,14 +208,23 @@ def _get_product_default_pricing(product):
         return saleprice, mrp, discount, unit
 
     variants = list(product.variants.all())
-    if variants:
-        v = variants[0]
-        saleprice = float(v.saleprice)
-        mrp = float(v.mrp) if v.mrp else saleprice
-        discount = float(v.discount) if v.discount else (
+    pos_variants = [v for v in variants if float(v.saleprice or 0) > 0]
+    chosen_variant = pos_variants[0] if pos_variants else (variants[0] if variants else None)
+    if chosen_variant:
+        saleprice = float(chosen_variant.saleprice)
+        mrp = float(chosen_variant.mrp) if chosen_variant.mrp else saleprice
+        discount = float(chosen_variant.discount) if chosen_variant.discount else (
             round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice else 0.0
         )
-        return saleprice, mrp, discount, v.weight_unit
+        return saleprice, mrp, discount, chosen_variant.weight_unit
+
+    if materials:
+        pm = materials[0]
+        saleprice = float(pm.saleprice)
+        mrp = float(pm.mrp) if pm.mrp else saleprice
+        discount = round(((mrp - saleprice) / mrp) * 100, 1) if mrp > saleprice and mrp > 0 else 0.0
+        unit = pm.material.name if pm.material_id else ''
+        return saleprice, mrp, discount, unit
 
     return 0.0, 0.0, 0.0, ''
 
@@ -880,9 +890,10 @@ def store_products_view(request):
             })
 
         # 2. Product Catalog List with Filtering & Sorting
-        qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'product_materials__material', 'colors', 'ratings')
+        qs = Product.objects.filter(~Q(status__in=['inactive', '0', 'disabled'])).prefetch_related('variants', 'product_materials__material', 'colors', 'ratings', 'customer_reviews')
 
         cat_raw = (request.GET.get('category') or request.GET.get('category_id') or '').strip()
+        clean_slug = ''
         if cat_raw and cat_raw.lower() not in ['all', 'collection', '']:
             clean_slug = cat_raw.lower().replace('_', ' ').replace('-', ' ').strip()
             cat_obj = Category.objects.filter(
@@ -891,7 +902,13 @@ def store_products_view(request):
                 Q(id=int(cat_raw) if cat_raw.isdigit() else -1)
             ).first()
             if clean_slug in ['jaap mala', 'jaap', 'jaapmala']:
-                qs = qs.filter(Q(subcategory__icontains='Jaap Mala') | Q(productname__icontains='Jaap Mala') | Q(category__icontains='Mala') | Q(categories__categoriename__icontains='Mala'))
+                qs = qs.filter(
+                    Q(subcategories__subcategory__icontains='Jaap Mala') |
+                    Q(subcategory__icontains='Jaap Mala') |
+                    Q(productname__icontains='Jaap Mala') |
+                    Q(productname__icontains='Japa Mala') |
+                    Q(product_type__icontains='Jaap Mala')
+                )
             elif clean_slug in ['rudraksha', '67']:
                 qs = qs.filter(Q(categories__id=67) | Q(category__icontains='Rudraksha') | Q(category_id__contains='67') | Q(productname__icontains='Rudraksha'))
             elif clean_slug in ['energy stone', 'energy', 'stone', '68']:
@@ -906,6 +923,22 @@ def store_products_view(request):
                 qs = qs.filter(Q(categories__id=71) | Q(category__icontains='Idol') | Q(category_id__contains='71') | Q(productname__icontains='Idol'))
             elif clean_slug in ['rakhi', '72']:
                 qs = qs.filter(Q(categories__id=72) | Q(category__icontains='Rakhi') | Q(category_id__contains='72') | Q(productname__icontains='Rakhi'))
+            elif clean_slug in ['anklet', 'anklets', '73']:
+                qs = qs.filter(
+                    Q(categories__id=73) |
+                    Q(category__icontains='Anklet') |
+                    Q(subcategories__subcategory__icontains='Anklet') |
+                    Q(subcategory__icontains='Anklet') |
+                    Q(productname__icontains='Anklet')
+                )
+            elif clean_slug in ['bracelet', 'bracelets', '74']:
+                qs = qs.filter(
+                    Q(categories__id=74) |
+                    Q(category__icontains='Bracelet') |
+                    Q(subcategories__subcategory__icontains='Bracelet') |
+                    Q(subcategory__icontains='Bracelet') |
+                    Q(productname__icontains='Bracelet')
+                )
             elif cat_obj:
                 qs = qs.filter(Q(categories=cat_obj) | Q(category__icontains=cat_obj.categoriename) | Q(category_id__contains=str(cat_obj.id)))
             else:
@@ -946,25 +979,23 @@ def store_products_view(request):
                 Q(metakeyword__icontains=search)
             )
 
+        min_val = None
         min_price = request.GET.get('min_price')
         if min_price is not None and str(min_price).strip() != '':
             try:
-                min_val = float(str(min_price).strip())
-                if min_val >= 0:
-                    qs = qs.filter(
-                        Q(variants__saleprice__gte=min_val) | Q(product_materials__saleprice__gte=min_val)
-                    )
+                parsed_min = float(str(min_price).strip())
+                if parsed_min >= 0:
+                    min_val = parsed_min
             except (ValueError, TypeError):
                 pass
 
+        max_val = None
         max_price = request.GET.get('max_price')
         if max_price is not None and str(max_price).strip() != '':
             try:
-                max_val = float(str(max_price).strip())
-                if max_val > 0:
-                    qs = qs.filter(
-                        Q(variants__saleprice__lte=max_val) | Q(product_materials__saleprice__lte=max_val)
-                    )
+                parsed_max = float(str(max_price).strip())
+                if parsed_max > 0:
+                    max_val = parsed_max
             except (ValueError, TypeError):
                 pass
 
@@ -973,23 +1004,47 @@ def store_products_view(request):
 
         # Sorting
         sort = request.GET.get('sort', 'newest')
-        if sort == 'price_low':
-            qs = qs.annotate(
-                min_price_val=Coalesce(Min('product_materials__saleprice'), Min('variants__saleprice'))
-            ).order_by('min_price_val')
-        elif sort == 'price_high':
-            qs = qs.annotate(
-                max_price_val=Coalesce(Max('product_materials__saleprice'), Max('variants__saleprice'))
-            ).order_by('-max_price_val')
-        elif sort in ['popular', 'popularity']:
-            qs = qs.annotate(num_ratings=Count('ratings')).order_by('-num_ratings', '-id')
-        else:
+        if sort in ['popular', 'popularity']:
+            if clean_slug in ['energy stone', 'energy', 'stone', '68']:
+                qs = qs.annotate(
+                    num_ratings=Count('ratings', distinct=True),
+                    cat_priority=Case(
+                        When(category__iexact='Energy Stone', then=0),
+                        When(subcategory__icontains='Frame', then=2),
+                        default=1,
+                        output_field=IntegerField(),
+                    ),
+                ).order_by('cat_priority', '-num_ratings', '-id')
+            else:
+                qs = qs.annotate(num_ratings=Count('ratings', distinct=True)).order_by('-num_ratings', '-id')
+        elif sort not in ('price_low', 'price_high'):
             qs = qs.order_by('-id')
+
+        # Evaluate accurate card display price filtering & price sorting
+        if min_val is not None or max_val is not None or sort in ('price_low', 'price_high'):
+            all_items = list(qs)
+            priced_items = []
+            for item in all_items:
+                sp, _, _, _ = _get_product_default_pricing(item)
+                if min_val is not None and sp < min_val:
+                    continue
+                if max_val is not None and sp > max_val:
+                    continue
+                priced_items.append((sp, item))
+
+            if sort == 'price_low':
+                priced_items.sort(key=lambda pair: (pair[0] <= 0, pair[0], -pair[1].id))
+            elif sort == 'price_high':
+                priced_items.sort(key=lambda pair: (-pair[0], -pair[1].id))
+
+            filtered_objects = [pair[1] for pair in priced_items]
+        else:
+            filtered_objects = qs
 
         # Pagination
         page = int(request.GET.get('page') or 1)
         limit = int(request.GET.get('limit') or 40)
-        paginator = Paginator(qs, limit)
+        paginator = Paginator(filtered_objects, limit)
         current_page = paginator.get_page(page)
 
         products_list = [format_product_summary(p) for p in current_page.object_list]
